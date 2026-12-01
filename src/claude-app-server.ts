@@ -72,6 +72,8 @@ type Run = {
   writeTurn: boolean;
   /** The folder each tool call runs in, by tool use ID, as Claude Code reports it to hooks. */
   toolFolders: Map<string, string>;
+  /** Shell commands running now, by tool use ID; a network request names the command when only one runs. */
+  toolCommands: Map<string, string>;
   /** Background agents' descriptions, by Claude Code's agent ID. */
   agentNames: Map<string, string>;
   wakeTimer?: ReturnType<typeof setTimeout>;
@@ -481,12 +483,17 @@ export class ClaudeAppServer implements ProviderServer {
     // Records the folder a command runs in, for its approval card.
     const recordFolder: HookCallback = async (hook, toolUseId) => {
       if (run && toolUseId && typeof hook.cwd === "string") run.toolFolders.set(toolUseId, hook.cwd);
+      const command = "tool_input" in hook ? (hook.tool_input as { command?: unknown } | undefined)?.command : undefined;
+      if (run && toolUseId && typeof command === "string") run.toolCommands.set(toolUseId, command);
       return { continue: true };
     };
     // A finished command may have committed, pushed or added a worktree, so Orchestra checks Git during the turn.
     const commandFinished: HookCallback = async (_hook, toolUseId) => {
       if (run && !run.finished) {
-        if (toolUseId) run.toolFolders.delete(toolUseId);
+        if (toolUseId) {
+          run.toolFolders.delete(toolUseId);
+          run.toolCommands.delete(toolUseId);
+        }
         this.emit("item/completed", { threadId: run.threadId, turnId: run.turn.id, item: { id: toolUseId ?? randomUUID(), type: "commandExecution" } });
       }
       return { continue: true };
@@ -527,7 +534,7 @@ export class ClaudeAppServer implements ProviderServer {
       threadId: thread.id, turn, query: this.query({ prompt: input, options }), input, abort,
       unanswered: new Set([first.uuid!]), interrupted: false, streamItems: new Map(), blockItems: new Map(),
       children: new Map(), requests: new Set(), finished: false, waiting: false,
-      writeTurn: implementation, toolFolders: new Map(), agentNames: new Map(),
+      writeTurn: implementation, toolFolders: new Map(), toolCommands: new Map(), agentNames: new Map(),
     };
     this.runs.set(thread.id, active);
     thread.turns = [...thread.turns.slice(-7), turn];
@@ -583,7 +590,8 @@ export class ClaudeAppServer implements ProviderServer {
       const requestedBy = options.agentID ? run.agentNames.get(options.agentID) ?? "" : undefined;
       const { summary, reason, host } = explainApproval({ toolName, input, writeTurn: run.writeTurn,
         decisionReason: options.decisionReason, blockedPath: options.blockedPath, title: options.title,
-        description: options.description, requestedBy });
+        description: options.description, requestedBy,
+        runningCommand: toolName === "SandboxNetworkAccess" && run.toolCommands.size === 1 ? [...run.toolCommands.values()][0] : undefined });
       let method: string;
       let params: Event["params"];
       if (writeTools.has(toolName)) {

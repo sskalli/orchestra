@@ -62,6 +62,8 @@ export type ApprovalRequest = {
   description?: string;
   /** The background agent that asked, by its description, or "" when its description is unknown. */
   requestedBy?: string;
+  /** The only shell command running when a network request arrived, which Claude Code does not attribute itself. */
+  runningCommand?: string;
 };
 
 export type ApprovalExplanation = { summary: string; reason: string; host?: string };
@@ -77,8 +79,9 @@ export function explainApproval(request: ApprovalRequest): ApprovalExplanation {
   if (toolName === "SandboxNetworkAccess") {
     host = typeof input.host === "string" ? input.host : undefined;
     summary = host ? `Permission requested to connect to ${host}.` : "Permission requested for network access.";
-    parts.push(`A command running in the sandbox wants to reach ${host ?? "a host"}, which this task is not allowed to reach yet.`,
-      "Allow for this task lets later commands reach it without asking.");
+    parts.push(`A command running in the sandbox wants to reach ${host ?? "a host"}, which this task is not allowed to reach yet.`);
+    if (request.runningCommand?.trim()) parts.push(`The command running now is ${quoted(request.runningCommand)}.`);
+    parts.push("Allow for this task lets later commands reach it without asking.");
   } else if (toolName === "Bash") {
     const outside = input.dangerouslyDisableSandbox === true;
     summary = outside ? "Permission requested to run a command outside the sandbox." : "Permission requested to run a command.";

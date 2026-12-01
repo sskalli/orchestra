@@ -235,6 +235,15 @@
 
 .swarm-node:not(:hover):not(.is-selected) .swarm-label-subtitle { display: none; }
 
+/* Hovering or focusing a node shows its whole project line, which may list several repositories. */
+.swarm-node:hover .swarm-label-subtitle .swarm-label-project,
+.swarm-team-label-content:focus-within .swarm-label-subtitle .swarm-label-project {
+  width: max-content;
+  max-width: 480px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .swarm-canvas-controls {
   position: absolute;
   z-index: 1;
