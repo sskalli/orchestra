@@ -758,7 +758,8 @@ function Conversation({
                     onError={(detail) => setEditing((current) => current && { ...current, error: detail || undefined })} />
                 ) : commandApproval ? (
                   <CommandApprovalCard approval={commandApproval} requestId={message.id} blocked={blocked}
-                    context={commandApproval.status === "pending" && !commandApproval.context ? laterReply(agent.messages, message) : undefined}
+                    context={commandApproval.status === "pending" && !commandApproval.context && !commandApproval.requestedBy
+                      ? laterReply(agent.messages, message) : undefined}
                     onResolve={onResolveCommandApproval} />
                 ) : <div className="chat-markdown">
                   <MessageMarkdown text={message.text} agentId={agent.id} idPrefix={message.id}

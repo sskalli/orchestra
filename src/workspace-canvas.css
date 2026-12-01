@@ -37,7 +37,7 @@
 .swarm-canvas-guides circle { fill: none; stroke: #2a2e32; stroke-width: 1; vector-effect: non-scaling-stroke; }
 .swarm-canvas-guides line { stroke: #b9ae94; stroke-width: 1; stroke-dasharray: 5 5; vector-effect: non-scaling-stroke; }
 /* Parent-child links: a row of small round white dots (zero-length dashes with round caps). */
-.swarm-canvas-guides .swarm-link line { stroke: #fff; stroke-width: 1; stroke-dasharray: 0 4; stroke-linecap: round; opacity: .8; }
+.swarm-canvas-guides line.swarm-link { stroke: #fff; stroke-width: 1; stroke-dasharray: 0 4; stroke-linecap: round; opacity: .8; }
 .swarm-signal { animation: swarm-signal-fade .35s ease-out forwards; }
 .swarm-canvas-guides .swarm-signal-link { stroke: #b9ae94; stroke-dasharray: 5 5; opacity: .65; }
 
