@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { UnknownCommandOutcome } from "./workspace-commands.ts";
 import { messageLengthProblem } from "./workspace-chat-recovery.ts";
-import { useComposerAssist } from "./workspace-composer.tsx";
+import { applyTextEdit, useComposerAssist } from "./workspace-composer.tsx";
+import { continueList } from "./workspace-composer-text.ts";
+import { useFileDrop } from "./workspace-file-drop.tsx";
 import { ModelPicker } from "./workspace-model-picker.tsx";
 import type { ModelChange } from "./workspace-model-picker.tsx";
 import { chooseModelSettings } from "./workspace-models.ts";
@@ -17,6 +19,8 @@ type NewSessionComposerProps = {
   onStarted: (agentId: string) => void;
 };
 
+const startShortcut = `${/Mac|iPhone|iPad/.test(globalThis.navigator?.platform ?? "") ? "⌘" : "Ctrl"}+Enter`;
+
 export function NewSessionComposer({ open, blocked, projects, onCancel, onCreate, onSend, onStarted }: NewSessionComposerProps) {
   const prompt = useRef<HTMLTextAreaElement>(null);
   const [text, setText] = useState("");
@@ -28,6 +32,7 @@ export function NewSessionComposer({ open, blocked, projects, onCancel, onCreate
   const [error, setError] = useState("");
   const [unknownOutcome, setUnknownOutcome] = useState(false);
   const assist = useComposerAssist({ textarea: prompt, anchor: prompt, value: text, projectIds, disabled: pending || !open });
+  const drop = useFileDrop({ textarea: prompt, disabled: pending || !open, onError: setError });
 
   useEffect(() => {
     if (open) prompt.current?.focus();
@@ -92,16 +97,27 @@ export function NewSessionComposer({ open, blocked, projects, onCancel, onCreate
       <button type="button" className="chat-icon-button" aria-label="Close new session" onClick={cancel} disabled={pending}>×</button>
     </header>
     <form onSubmit={(event) => { event.preventDefault(); void submit(); }}>
-      <label className="new-session-field">First message
-        <textarea ref={prompt} rows={6} placeholder="What would you like to work on?" enterKeyHint="send" {...assist.inputProps}
+      <label className="new-session-field" {...drop.dropProps}>First message
+        <textarea ref={prompt} rows={6} placeholder="What would you like to work on?" enterKeyHint="enter" {...assist.inputProps}
           value={text} onChange={(event) => setText(event.target.value)} disabled={pending} required
           onBlur={assist.onBlur} onKeyDown={(event) => {
-            if (assist.handleKey(event) || event.key !== "Enter" || event.shiftKey) return;
+            if (assist.handleKey(event) || event.key !== "Enter") return;
+            // Enter adds a line (continuing a list item); Ctrl or Cmd+Enter starts the session.
+            if (event.ctrlKey || event.metaKey) {
+              event.preventDefault();
+              void submit();
+              return;
+            }
+            if (event.shiftKey || event.altKey) return;
+            const { value, selectionStart, selectionEnd } = event.currentTarget;
+            const edit = continueList(value, selectionStart, selectionEnd);
+            if (!edit) return;
             event.preventDefault();
-            void submit();
+            applyTextEdit(event.currentTarget, edit);
           }} />
       </label>
       {assist.menu}
+      {drop.uploading > 0 && <p role="status">Attaching {drop.uploading} file{drop.uploading === 1 ? "" : "s"}…</p>}
       <label className="new-session-field">Session name <span>(optional)</span>
         <input value={name} placeholder="Uses the first line of your message" maxLength={60}
           onChange={(event) => setName(event.target.value)} disabled={pending || Boolean(createdId)} />
@@ -126,7 +142,8 @@ export function NewSessionComposer({ open, blocked, projects, onCancel, onCreate
       {error && <p className="new-session-error" role="alert">{error}</p>}
       <footer>
         <button type="button" onClick={cancel} disabled={pending}>Cancel</button>
-        <button type="submit" disabled={blocked || pending || unknownOutcome || !text.trim()}>
+        <button type="submit" disabled={blocked || pending || unknownOutcome || !text.trim()}
+          title={startShortcut}>
           {pending ? "Sending…" : createdId ? "Retry message" : "Start session"}
         </button>
       </footer>
