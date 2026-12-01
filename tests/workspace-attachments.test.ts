@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { AttachmentTooLarge, attachmentLimits, readAttachmentBody, sanitizeAttachmentName, saveAttachment } from "../src/workspace-attachments.ts";
+import { AttachmentTooLarge, attachmentLimits, deleteAttachment, readAttachmentBody, sanitizeAttachmentName, saveAttachment } from "../src/workspace-attachments.ts";
 import { ClaudeAppServer } from "../src/claude-app-server.ts";
 
 const base = mkdtempSync(join(tmpdir(), "orchestra-attachments-"));
@@ -118,4 +118,29 @@ test("the attachments endpoint stores a file from the workspace page and returns
   assert.equal((await upload("a.txt", { Origin: "http://evil.test", "Content-Type": "application/octet-stream" })).status, 403);
   assert.equal((await upload("a.txt", { Origin: origin, "Content-Type": "text/plain" })).status, 403);
   assert.equal((await fetch(`${origin}/api/attachments`)).status, 404, "stored files are never served back");
+
+  // Removing a file from an unsent message deletes it, but only for the page and only a stored attachment.
+  const remove = (target: string, headers: Record<string, string> = { Origin: origin }) =>
+    fetch(`${origin}/api/attachments?path=${encodeURIComponent(target)}`, { method: "DELETE", headers });
+  assert.equal((await remove(path, {})).status, 403);
+  assert.equal((await remove(join(path, "..", "..", "..", "x"))).status, 404);
+  assert.equal(statSync(path).isFile(), true, "a refused request leaves the file");
+  assert.equal((await remove(path)).status, 204);
+  assert.throws(() => statSync(path));
+  assert.throws(() => statSync(dirname(path)), "the file's folder goes with it");
+  assert.equal((await remove(path)).status, 404, "deleting twice is harmless");
+});
+
+test("only stored attachments can be deleted", async () => {
+  const root = mkdtempSync(join(base, "delete-"));
+  const stored = await saveAttachment(root, "a.txt", Buffer.from("x"));
+  const other = join(root, "keep.txt");
+  writeFileSync(other, "x");
+  mkdirSync(join(root, "not-an-id"));
+  writeFileSync(join(root, "not-an-id", "b.txt"), "x");
+  for (const target of [other, root, dirname(stored), join(root, "not-an-id", "b.txt"), join(stored, "..", "..", "keep.txt")]) {
+    assert.equal(await deleteAttachment(root, target), false, target);
+  }
+  assert.equal(statSync(other).isFile() && statSync(stored).isFile(), true);
+  assert.equal(await deleteAttachment(root, stored), true);
 });

@@ -35,6 +35,11 @@ async function upload(file: File) {
 
 export type AttachedFile = { path: string; name: string };
 
+/** Best effort: a copy that could not be deleted only stays on disk. */
+function deleteStored(paths: string[]) {
+  for (const path of paths) void fetch(`/api/attachments?path=${encodeURIComponent(path)}`, { method: "DELETE" }).catch(() => {});
+}
+
 /** Wraps a path in inline code, with a longer fence when the path itself contains backticks. */
 function pathReference(path: string) {
   const fence = "`".repeat(Math.max(0, ...[...path.matchAll(/`+/g)].map(([run]) => run.length)) + 1);
@@ -132,8 +137,18 @@ export function useFileDrop({ disabled, onError, scope }: {
 
   return {
     dropProps, uploading, files,
-    remove: (path: string) => setFiles((current) => current.filter((file) => file.path !== path)),
+    /** Takes a file off the message and deletes its stored copy. */
+    remove: (path: string) => {
+      setFiles((current) => current.filter((file) => file.path !== path));
+      deleteStored([path]);
+    },
+    /** Forgets the files once the message that carries them is sent; their stored copies stay for the agent. */
     clear: () => setFiles([]),
+    /** Drops the files of a message that will not be sent, deleting their stored copies. */
+    discard: () => {
+      deleteStored(filesRef.current.map(({ path }) => path));
+      setFiles([]);
+    },
   };
 }
 

@@ -51,7 +51,8 @@ export function NewSessionComposer({ open, blocked, projects, onCancel, onCreate
   function cancel() {
     if (pending) return;
     reset();
-    drop.clear();
+    // Files of a message that will never be sent are deleted.
+    drop.discard();
     onCancel();
   }
 

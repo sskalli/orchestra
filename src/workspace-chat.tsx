@@ -206,6 +206,10 @@ function MessageEditor({ value, saving, error, onChange, onSave, onCancel, onErr
     element.setSelectionRange(element.value.length, element.value.length);
   }, []);
   const save = () => onSave(drop.files);
+  const cancel = () => {
+    drop.discard();
+    onCancel();
+  };
   return (
     <div className="chat-message-editor" {...drop.dropProps}>
       <textarea ref={input} aria-label="Edit message" value={value} readOnly={saving}
@@ -216,7 +220,7 @@ function MessageEditor({ value, saving, error, onChange, onSave, onCancel, onErr
           if (event.key === "Escape") {
             event.preventDefault();
             event.stopPropagation();
-            if (!saving) onCancel();
+            if (!saving) cancel();
           } else if (event.key === "Enter" && !event.shiftKey) {
             event.preventDefault();
             save();
@@ -227,7 +231,7 @@ function MessageEditor({ value, saving, error, onChange, onSave, onCancel, onErr
       <div className="chat-message-editor-footer">
         <AttachmentPills files={drop.files} uploading={drop.uploading} onRemove={drop.remove} disabled={saving} />
         <div className="chat-message-editor-actions">
-          <button type="button" className="chat-steer" disabled={saving} onClick={onCancel}>Cancel</button>
+          <button type="button" className="chat-steer" disabled={saving} onClick={cancel}>Cancel</button>
           <button type="button" className="chat-steer" disabled={saving || (!value.trim() && !drop.files.length)} onClick={save}>
             {saving ? "Sending…" : "Send edit"}
           </button>
