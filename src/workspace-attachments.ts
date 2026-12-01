@@ -55,6 +55,8 @@ export async function readAttachmentBody(request: IncomingMessage) {
     request.on("data", onData);
     request.once("end", () => resolve());
     request.once("error", reject);
+    // A client that disconnects mid-upload emits only "close"; settling twice is harmless.
+    request.once("close", () => reject(new Error("The upload was interrupted.")));
   });
   if (size > attachmentLimits.maxFileBytes) throw new AttachmentTooLarge();
   return Buffer.concat(chunks);

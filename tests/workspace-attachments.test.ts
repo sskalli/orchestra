@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -76,6 +76,13 @@ test("Claude reads attachments without asking, but nothing else nearby", async (
   assert.deepEqual(asked, []);
   assert.equal((await handler("Read", { file_path: join(root, "..", "secret") }, { signal, agentID: "a" })).behavior, "deny");
   assert.equal((await handler("Write", { file_path: join(root, "id", "notes.md") }, { signal, agentID: "a" })).behavior, "deny");
+  // A pattern that climbs out of the folder, or a symlink inside it, is not a read of the folder.
+  assert.equal((await handler("Glob", { pattern: "../../**/*", path: root }, { signal, agentID: "a" })).behavior, "deny");
+  mkdirSync(join(base, "outside"), { recursive: true });
+  mkdirSync(root, { recursive: true });
+  writeFileSync(join(base, "outside", "secret.txt"), "x");
+  symlinkSync(join(base, "outside"), join(root, "link"));
+  assert.equal((await handler("Read", { file_path: join(root, "link", "secret.txt") }, { signal, agentID: "a" })).behavior, "deny");
   assert.deepEqual(asked, ["item/commandExecution/requestApproval", "item/fileChange/requestApproval"]);
 });
 

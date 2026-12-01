@@ -86,15 +86,18 @@ export function useFileDrop({ disabled, onError, scope }: {
     }
     onError("");
     setUploading((count) => count + dropped.length);
+    let settled = 0;
     try {
       for (const file of dropped) {
         const path = await upload(file);
+        settled += 1;
         setUploading((count) => count - 1);
         setFiles((current) => [...current, { path, name: path.split(/[\\/]/).pop() || file.name }]);
       }
     } catch (error) {
       onError(error instanceof Error ? error.message : "The files could not be attached.");
-      setUploading(0);
+      // Only this drop's unfinished files stop counting; another drop may still be uploading.
+      setUploading((count) => Math.max(0, count - (dropped.length - settled)));
     }
   }
 
