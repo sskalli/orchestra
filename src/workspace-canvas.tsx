@@ -587,7 +587,6 @@ export function WorkspaceCanvas({
             <circle key={`${index}-${ring}`} cx={team.x} cy={team.y} r={radiusAt(ring + 1)} />
           )))}
           {[...links].map(([id, [child, parent]]) => <g key={id} className="swarm-link">
-            <line className="swarm-link-halo" x1={child.x} y1={child.y} x2={parent.x} y2={parent.y} />
             <line x1={child.x} y1={child.y} x2={parent.x} y2={parent.y} />
           </g>)}
           {signals.map((signal) => {

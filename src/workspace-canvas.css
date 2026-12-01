@@ -36,9 +36,8 @@
 .swarm-canvas-guides { z-index: 0; overflow: visible; pointer-events: none; }
 .swarm-canvas-guides circle { fill: none; stroke: #2a2e32; stroke-width: 1; vector-effect: non-scaling-stroke; }
 .swarm-canvas-guides line { stroke: #b9ae94; stroke-width: 1; stroke-dasharray: 5 5; vector-effect: non-scaling-stroke; }
-/* Parent-child links: a hairline solid white line (half a CSS pixel, one device pixel on high-density screens) over a barely visible glow. */
-.swarm-canvas-guides .swarm-link line { stroke: #fff; stroke-width: .5; stroke-dasharray: none; stroke-linecap: round; }
-.swarm-canvas-guides .swarm-link line.swarm-link-halo { stroke-width: 1.5; opacity: .08; }
+/* Parent-child links: a row of small round white dots (zero-length dashes with round caps). */
+.swarm-canvas-guides .swarm-link line { stroke: #fff; stroke-width: 1.5; stroke-dasharray: 0 5; stroke-linecap: round; opacity: .8; }
 .swarm-signal { animation: swarm-signal-fade .35s ease-out forwards; }
 .swarm-canvas-guides .swarm-signal-link { stroke: #b9ae94; stroke-dasharray: 5 5; opacity: .65; }
 
