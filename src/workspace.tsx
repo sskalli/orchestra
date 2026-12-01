@@ -1,6 +1,6 @@
 import { LuArchive, LuMessageSquare, LuMessageSquareDot, LuPlus, LuTriangleAlert } from "react-icons/lu";
 import { agentAppearance } from "./workspace-agent-appearance.ts";
-import { documentTitle, effectiveAgentStatus, needsUserInput } from "./workspace-status.ts";
+import { documentIcon, documentTitle, effectiveAgentStatus, needsUserInput } from "./workspace-status.ts";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { WorkspaceCanvas } from "./workspace-canvas.tsx";
@@ -220,6 +220,12 @@ function WorkspaceView({ snapshot, connected, mode, signals }: { snapshot: Snaps
   function changeProjectFilter(next: ProjectFilter) {
     setSavedProjectFilter(next);
     preferences.writeProjectFilter(next);
+    // The open chat closes when its task leaves the map. Opening a hidden task from the Inbox still works afterwards.
+    const open = agents.find((agent) => agent.id === selectedId);
+    if (open && !open.archivedAt && !newTaskOpen &&
+        !filterAgentsByProject(agents.filter((agent) => !agent.archivedAt), next).some((agent) => agent.id === open.id)) {
+      select(null);
+    }
   }
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [newTaskOpen, setNewTaskOpen] = useState(false);
@@ -385,6 +391,11 @@ function WorkspaceView({ snapshot, connected, mode, signals }: { snapshot: Snaps
   const inboxHasActivity = unseen.unread;
   const title = documentTitle(unseen.alerts);
   useEffect(() => { document.title = title; }, [title]);
+  const icon = documentIcon(unseen.alerts);
+  useEffect(() => {
+    const link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
+    if (link && link.getAttribute("href") !== icon) link.setAttribute("href", icon);
+  }, [icon]);
   // A chat left open in a background tab has not been seen, so it acknowledges nothing until the page is shown.
   const pageVisible = usePageVisible();
   const selectedRoot = chatOpen && selectedId && pageVisible ? rootOf(selectedId) : undefined;
@@ -482,13 +493,14 @@ function WorkspaceView({ snapshot, connected, mode, signals }: { snapshot: Snaps
       ? { type: "archive", agentId, stopRunning: hasRunning }
       : { type: action, agentId });
 
+    const ids = new Set(affected.map((agent) => agent.id));
     if (action === "delete") {
-      const ids = new Set(affected.map((agent) => agent.id));
       draftsRef.current = Object.fromEntries(Object.entries(draftsRef.current).filter(([id]) => !ids.has(id)));
       setDrafts(draftsRef.current);
-      if (selectedId && ids.has(selectedId)) select(null);
-      requestAnimationFrame(() => archivedToggle.current?.focus());
     }
+    // Archiving or deleting a task closes its open chat, including a child chat of that task.
+    if (action !== "restore" && selectedId && ids.has(selectedId)) select(null);
+    if (action !== "restore") requestAnimationFrame(() => archivedToggle.current?.focus());
   }
 
   function renderChat(agent: Agent) {
@@ -558,6 +570,8 @@ function WorkspaceView({ snapshot, connected, mode, signals }: { snapshot: Snaps
       onSteer={(value) => submit("steer", value)}
       onEditMessage={agent.directTask && !agent.nativeChild
         ? (messageId, text) => send({ type: "editMessage", agentId: agent.id, messageId, text }) : undefined}
+      onDeleteQueuedMessage={agent.directTask && !agent.nativeChild
+        ? (messageId) => send({ type: "deleteQueuedMessage", agentId: agent.id, messageId }) : undefined}
       onCancel={() => send({ type: "cancel", agentId: agent.id })}
       onResumeQueue={() => send({ type: "resumeQueue", agentId: agent.id })}
       onClose={() => closeAgent(true)}

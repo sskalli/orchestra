@@ -47,7 +47,7 @@ test("provider model lists become picker options, and the current choice resolve
     { id: "opus", model: "opus", displayName: "Duplicate" },
   ]);
   assert.deepEqual(options, [
-    { id: "", label: "Default (recommended)", aliases: ["default", "claude-opus-5-5"], efforts: ["low", "max"], isDefault: true },
+    { id: "", label: "Default", aliases: ["default", "claude-opus-5-5"], efforts: ["low", "max"], isDefault: true },
     { id: "opus", label: "Opus", aliases: ["claude-opus-5-5"], efforts: [] },
   ]);
   assert.equal(currentModelChoice(undefined, options).option, options[0]);

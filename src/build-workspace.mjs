@@ -22,11 +22,12 @@ const result = await build({
 });
 await copyFile("index.html", "dist/index.html");
 await copyFile("src/orchestra-icon.svg", join(outdir, "orchestra-icon.svg"));
+await copyFile("src/orchestra-icon-alert.svg", join(outdir, "orchestra-icon-alert.svg"));
 
 // Prune chunks older than the previous build. The previous build's files stay, so a tab opened before this build
 // can still load its lazy chunks (for example Mermaid) until it reloads.
 const current = Object.keys(result.metafile.outputs).map((path) => basename(path));
-const keep = new Set([...current, ...previous, "orchestra-icon.svg", basename(manifest)]);
+const keep = new Set([...current, ...previous, "orchestra-icon.svg", "orchestra-icon-alert.svg", basename(manifest)]);
 for (const file of await readdir(outdir)) {
   if (!keep.has(file)) await rm(join(outdir, file), { force: true });
 }

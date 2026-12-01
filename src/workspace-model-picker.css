@@ -8,8 +8,8 @@
   max-width: 100%;
 }
 
-/* Left-aligned in the composer toolbar; it takes the free space so the pill truncates instead of wrapping. */
-.chat-composer-actions > .chat-model-picker { flex: 1 1 0; }
+/* Right-aligned in the composer toolbar, beside the steer toggle; attached files take the free space on the left. */
+.chat-composer-actions > .chat-model-picker { flex: 0 1 auto; }
 /* The container sits on the toolbar, not the composer: size containment would trap the composer's fixed slash menu. */
 .chat-composer-actions { container: chat-composer-actions / inline-size; }
 

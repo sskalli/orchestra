@@ -1,7 +1,7 @@
 // Presents Claude Code sessions through the App Server protocol subset that WorkspaceRuntime uses.
 // A thread is one Claude Code session; a turn is one query over a streamed input that also carries steering messages.
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { createSdkMcpServer, getSessionMessages, query as claudeQuery, tool } from "@anthropic-ai/claude-agent-sdk";
 import type { CanUseTool, EffortLevel, HookCallback, ModelInfo, Options, PermissionResult, PermissionUpdate, Query, SDKMessage, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
@@ -22,6 +22,15 @@ function claudeModel(model: unknown) {
 const writeTools = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 /** Tools that only read files, with the input field naming the file or folder they read. */
 const readTools: Readonly<Record<string, string>> = { Read: "file_path", Glob: "path", Grep: "path" };
+
+/** The path with symlinks resolved, or just normalized when it does not exist yet. */
+function realOrResolved(path: string) {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
 
 function insideRoot(root: string, path: string) {
   const offset = relative(root, path);
@@ -63,6 +72,8 @@ type Run = {
   writeTurn: boolean;
   /** The folder each tool call runs in, by tool use ID, as Claude Code reports it to hooks. */
   toolFolders: Map<string, string>;
+  /** Shell commands running now, by tool use ID; a network request names the command when only one runs. */
+  toolCommands: Map<string, string>;
   /** Background agents' descriptions, by Claude Code's agent ID. */
   agentNames: Map<string, string>;
   wakeTimer?: ReturnType<typeof setTimeout>;
@@ -190,7 +201,7 @@ export class ClaudeAppServer implements ProviderServer {
     this.journalPath = journalPath;
     this.query = query;
     this.wakeDelayMs = options.wakeDelayMs ?? defaultWakeDelayMs;
-    this.readableRoots = (options.readableRoots ?? []).filter(isAbsolute).map((root) => resolve(root));
+    this.readableRoots = (options.readableRoots ?? []).filter(isAbsolute).map(realOrResolved);
     this.sessionMessages = options.sessionMessages ??
       ((sessionId) => getSessionMessages(sessionId, { includeSystemMessages: true }));
     this.load();
@@ -413,7 +424,8 @@ export class ClaudeAppServer implements ProviderServer {
       thread.resumeAt = entries[index - 1].uuid;
     }
     const kept = thread.turns.findIndex(({ id }) => id === prompt);
-    if (kept >= 0) thread.turns = thread.turns.slice(0, kept);
+    // Only the latest turns are journaled: a prompt older than all of them leaves nothing to keep.
+    thread.turns = kept >= 0 ? thread.turns.slice(0, kept) : [];
     this.save();
     return { thread: { id: thread.id, turns: [] }, turnsBackwardsCursor: null, itemsBackwardsCursor: null };
   }
@@ -471,12 +483,17 @@ export class ClaudeAppServer implements ProviderServer {
     // Records the folder a command runs in, for its approval card.
     const recordFolder: HookCallback = async (hook, toolUseId) => {
       if (run && toolUseId && typeof hook.cwd === "string") run.toolFolders.set(toolUseId, hook.cwd);
+      const command = "tool_input" in hook ? (hook.tool_input as { command?: unknown } | undefined)?.command : undefined;
+      if (run && toolUseId && typeof command === "string") run.toolCommands.set(toolUseId, command);
       return { continue: true };
     };
     // A finished command may have committed, pushed or added a worktree, so Orchestra checks Git during the turn.
     const commandFinished: HookCallback = async (_hook, toolUseId) => {
       if (run && !run.finished) {
-        if (toolUseId) run.toolFolders.delete(toolUseId);
+        if (toolUseId) {
+          run.toolFolders.delete(toolUseId);
+          run.toolCommands.delete(toolUseId);
+        }
         this.emit("item/completed", { threadId: run.threadId, turnId: run.turn.id, item: { id: toolUseId ?? randomUUID(), type: "commandExecution" } });
       }
       return { continue: true };
@@ -517,7 +534,7 @@ export class ClaudeAppServer implements ProviderServer {
       threadId: thread.id, turn, query: this.query({ prompt: input, options }), input, abort,
       unanswered: new Set([first.uuid!]), interrupted: false, streamItems: new Map(), blockItems: new Map(),
       children: new Map(), requests: new Set(), finished: false, waiting: false,
-      writeTurn: implementation, toolFolders: new Map(), agentNames: new Map(),
+      writeTurn: implementation, toolFolders: new Map(), toolCommands: new Map(), agentNames: new Map(),
     };
     this.runs.set(thread.id, active);
     thread.turns = [...thread.turns.slice(-7), turn];
@@ -558,7 +575,8 @@ export class ClaudeAppServer implements ProviderServer {
       if (toolName.startsWith(`mcp__${toolServerName}__`) && options.mcpServer?.source === "sdk") return { behavior: "allow", updatedInput: input };
       const readPath = Object.hasOwn(readTools, toolName) ? input[readTools[toolName]] : undefined;
       if (typeof readPath === "string" && isAbsolute(readPath) && !readPath.includes("\0") &&
-          this.readableRoots.some((root) => insideRoot(root, resolve(readPath)))) {
+          !/(^|[\\/])\.\.([\\/]|$)/.test(String(input.pattern ?? "") + "/" + String(input.glob ?? "")) &&
+          this.readableRoots.some((root) => insideRoot(root, realOrResolved(readPath)))) {
         return { behavior: "allow", updatedInput: input };
       }
       // A repository task may write its repositories, and the sandbox keeps a command to those folders and its allowed
@@ -572,7 +590,8 @@ export class ClaudeAppServer implements ProviderServer {
       const requestedBy = options.agentID ? run.agentNames.get(options.agentID) ?? "" : undefined;
       const { summary, reason, host } = explainApproval({ toolName, input, writeTurn: run.writeTurn,
         decisionReason: options.decisionReason, blockedPath: options.blockedPath, title: options.title,
-        description: options.description, requestedBy });
+        description: options.description, requestedBy,
+        runningCommand: toolName === "SandboxNetworkAccess" && run.toolCommands.size === 1 ? [...run.toolCommands.values()][0] : undefined });
       let method: string;
       let params: Event["params"];
       if (writeTools.has(toolName)) {

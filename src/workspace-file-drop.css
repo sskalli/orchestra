@@ -1,0 +1,57 @@
+/* Attached files: one pill per file, sized like the model picker's pill. */
+.chat-attachments {
+  display: flex;
+  flex: 1 1 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.chat-attachment {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  height: 22px;
+  padding: 0 8px 0 4px;
+  border: 1px solid var(--sw-line);
+  border-radius: 999px;
+  color: var(--text-secondary);
+  font-size: .67rem;
+}
+
+.chat-attachment > span { overflow: hidden; min-width: 0; text-overflow: ellipsis; white-space: nowrap; }
+
+.chat-attachment-remove {
+  position: relative;
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.chat-attachment-remove svg { grid-area: 1 / 1; width: 12px; height: 12px; }
+.chat-attachment-x { visibility: hidden; }
+.chat-attachment-remove:is(:hover, :focus-visible) { background: var(--sw-control-hover); color: var(--text-primary); }
+.chat-attachment-remove:is(:hover, :focus-visible) .chat-attachment-file { visibility: hidden; }
+.chat-attachment-remove:is(:hover, :focus-visible) .chat-attachment-x { visibility: visible; }
+.chat-attachment-remove:focus-visible { outline: 1px solid var(--control-highlight); outline-offset: 1px; }
+.chat-attachment-remove:disabled { cursor: default; opacity: .55; }
+@media (hover: none) {
+  .chat-attachment-file { visibility: hidden; }
+  .chat-attachment-x { visibility: visible; }
+}
+
+.chat-attachment-status { color: var(--text-muted); font-size: .62rem; }
