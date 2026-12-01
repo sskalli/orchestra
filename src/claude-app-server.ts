@@ -1,7 +1,7 @@
 // Presents Claude Code sessions through the App Server protocol subset that WorkspaceRuntime uses.
 // A thread is one Claude Code session; a turn is one query over a streamed input that also carries steering messages.
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { createSdkMcpServer, getSessionMessages, query as claudeQuery, tool } from "@anthropic-ai/claude-agent-sdk";
 import type { CanUseTool, EffortLevel, HookCallback, ModelInfo, Options, PermissionResult, PermissionUpdate, Query, SDKMessage, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
@@ -22,6 +22,15 @@ function claudeModel(model: unknown) {
 const writeTools = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 /** Tools that only read files, with the input field naming the file or folder they read. */
 const readTools: Readonly<Record<string, string>> = { Read: "file_path", Glob: "path", Grep: "path" };
+
+/** The path with symlinks resolved, or just normalized when it does not exist yet. */
+function realOrResolved(path: string) {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
 
 function insideRoot(root: string, path: string) {
   const offset = relative(root, path);
@@ -190,7 +199,7 @@ export class ClaudeAppServer implements ProviderServer {
     this.journalPath = journalPath;
     this.query = query;
     this.wakeDelayMs = options.wakeDelayMs ?? defaultWakeDelayMs;
-    this.readableRoots = (options.readableRoots ?? []).filter(isAbsolute).map((root) => resolve(root));
+    this.readableRoots = (options.readableRoots ?? []).filter(isAbsolute).map(realOrResolved);
     this.sessionMessages = options.sessionMessages ??
       ((sessionId) => getSessionMessages(sessionId, { includeSystemMessages: true }));
     this.load();
@@ -413,7 +422,8 @@ export class ClaudeAppServer implements ProviderServer {
       thread.resumeAt = entries[index - 1].uuid;
     }
     const kept = thread.turns.findIndex(({ id }) => id === prompt);
-    if (kept >= 0) thread.turns = thread.turns.slice(0, kept);
+    // Only the latest turns are journaled: a prompt older than all of them leaves nothing to keep.
+    thread.turns = kept >= 0 ? thread.turns.slice(0, kept) : [];
     this.save();
     return { thread: { id: thread.id, turns: [] }, turnsBackwardsCursor: null, itemsBackwardsCursor: null };
   }
@@ -558,7 +568,8 @@ export class ClaudeAppServer implements ProviderServer {
       if (toolName.startsWith(`mcp__${toolServerName}__`) && options.mcpServer?.source === "sdk") return { behavior: "allow", updatedInput: input };
       const readPath = Object.hasOwn(readTools, toolName) ? input[readTools[toolName]] : undefined;
       if (typeof readPath === "string" && isAbsolute(readPath) && !readPath.includes("\0") &&
-          this.readableRoots.some((root) => insideRoot(root, resolve(readPath)))) {
+          !/(^|[\\/])\.\.([\\/]|$)/.test(String(input.pattern ?? "") + "/" + String(input.glob ?? "")) &&
+          this.readableRoots.some((root) => insideRoot(root, realOrResolved(readPath)))) {
         return { behavior: "allow", updatedInput: input };
       }
       // A repository task may write its repositories, and the sandbox keeps a command to those folders and its allowed

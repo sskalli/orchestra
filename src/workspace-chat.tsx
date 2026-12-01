@@ -7,7 +7,8 @@ import { LuArrowUp, LuEllipsis, LuPencil, LuSquare } from "react-icons/lu";
 import { CopyButton } from "./copy-button.tsx";
 import { ChatMarkdown, InlineCodeCopy } from "./workspace-markdown.tsx";
 import { useComposerAssist } from "./workspace-composer.tsx";
-import { useFileDrop } from "./workspace-file-drop.tsx";
+import { AttachmentPills, useFileDrop, withAttachments } from "./workspace-file-drop.tsx";
+import type { AttachedFile } from "./workspace-file-drop.tsx";
 import type { ApprovalChoice, PermissionApproval, SystemMessageKind, WorkspaceAgent, WorkspaceMessage } from "./workspace-runtime.ts";
 import { messageLengthProblem, OrderedSends, restoredDraft, retryableMessageId } from "./workspace-chat-recovery.ts";
 
@@ -191,20 +192,26 @@ function MessageActions({ message, onRetry, retrying, retryDisabled, onEdit, edi
   );
 }
 
-/** Edits a sent message in place. Enter sends, Shift+Enter adds a line, and Escape cancels. */
-function MessageEditor({ value, saving, error, onChange, onSave, onCancel }: {
+/** Edits a sent message in place. Enter sends, Shift+Enter adds a line, and Escape cancels. Files can be dropped on it. */
+function MessageEditor({ value, saving, error, onChange, onSave, onCancel, onError }: {
   value: string; saving?: boolean; error?: string;
-  onChange: (text: string) => void; onSave: () => void; onCancel: () => void;
+  onChange: (text: string) => void; onSave: (files: AttachedFile[]) => void; onCancel: () => void; onError: (message: string) => void;
 }) {
   const input = useRef<HTMLTextAreaElement>(null);
+  const drop = useFileDrop({ disabled: saving, onError });
   useLayoutEffect(() => {
     const element = input.current;
     if (!element) return;
     element.focus({ preventScroll: true });
     element.setSelectionRange(element.value.length, element.value.length);
   }, []);
+  const save = () => onSave(drop.files);
+  const cancel = () => {
+    drop.discard();
+    onCancel();
+  };
   return (
-    <div className="chat-message-editor">
+    <div className="chat-message-editor" {...drop.dropProps}>
       <textarea ref={input} aria-label="Edit message" value={value} readOnly={saving}
         rows={Math.min(12, Math.max(2, value.split("\n").length))}
         onChange={(event) => onChange(event.target.value)}
@@ -213,21 +220,22 @@ function MessageEditor({ value, saving, error, onChange, onSave, onCancel }: {
           if (event.key === "Escape") {
             event.preventDefault();
             event.stopPropagation();
-            if (!saving) onCancel();
+            if (!saving) cancel();
           } else if (event.key === "Enter" && !event.shiftKey) {
             event.preventDefault();
-            onSave();
+            save();
           }
         }} />
-      <p className="chat-message-editor-note">
-        Sending rewinds the conversation to this message: it and everything after it are removed, and the agent answers the edited message. Files on disk are not reverted.
-      </p>
+      <p className="chat-message-editor-note">Sending rewinds the chat to this message. File changes stay.</p>
       {error && <p className="chat-error" role="alert">{error}</p>}
-      <div className="chat-message-editor-actions">
-        <button type="button" className="chat-steer" disabled={saving} onClick={onCancel}>Cancel</button>
-        <button type="button" className="chat-steer" disabled={saving || !value.trim()} onClick={onSave}>
-          {saving ? "Sending…" : "Send edit"}
-        </button>
+      <div className="chat-message-editor-footer">
+        <AttachmentPills files={drop.files} uploading={drop.uploading} onRemove={drop.remove} disabled={saving} />
+        <div className="chat-message-editor-actions">
+          <button type="button" className="chat-steer" disabled={saving} onClick={cancel}>Cancel</button>
+          <button type="button" className="chat-steer" disabled={saving || (!value.trim() && !drop.files.length)} onClick={save}>
+            {saving ? "Sending…" : "Send edit"}
+          </button>
+        </div>
       </div>
     </div>
   );
@@ -380,10 +388,10 @@ function Conversation({
   const archived = agent.archivedAt !== undefined;
   const blocked = Boolean(disabled || archived || agent.lifecycleBusy || agent.nativeChild);
   const sending = pendingSends > 0;
-  const readyToSend = !blocked && Boolean(draft.trim());
   const assist = useComposerAssist({ textarea: composerInput, anchor: composerBox, value: draft,
     projectIds: repositoryScope?.map(({ id }) => id) ?? [], disabled: Boolean(agent.lifecycleBusy) });
-  const drop = useFileDrop({ textarea: composerInput, disabled: blocked || Boolean(agent.lifecycleBusy), onError: setError });
+  const drop = useFileDrop({ disabled: blocked || Boolean(agent.lifecycleBusy), onError: setError, scope: `chat:${agent.id}` });
+  const readyToSend = !blocked && (Boolean(draft.trim()) || drop.files.length > 0);
   const hasFocusMessage = agent.messages.some((message) => message.id === focusMessageId);
   const shownInConversation = (detail: string) => agent.messages.some((message) =>
     message.role === "system" && Boolean(message.text) && (message.text.includes(detail) || detail.includes(message.text)));
@@ -552,12 +560,13 @@ function Conversation({
 
   async function send(action: (text: string) => Promise<void> | void) {
     if (!readyToSend) return;
-    const submitted = draftRef.current;
+    const submitted = withAttachments(draftRef.current, drop.files);
     const tooLong = messageLengthProblem(submitted.trim());
     if (tooLong) {
       setError(tooLong);
       return;
     }
+    drop.clear();
     // Clear exactly the submitted text now, so typing during the request starts a new message.
     // Sends run in order; a failure cancels later ones and puts every unsent text back in order.
     updateDraft("");
@@ -613,9 +622,9 @@ function Conversation({
   const editDisabledReason = sending || retrying || agent.status === "working" || agent.canCancel || agent.queueDepth > 0
     ? "Wait for the agent to finish and the queue to empty before editing" : undefined;
 
-  const saveEdit = useCallback(async () => {
+  const saveEdit = useCallback(async (files: AttachedFile[]) => {
     if (!editing || editing.saving || !onEditMessage) return;
-    const text = editing.text.trim();
+    const text = withAttachments(editing.text.trim(), files);
     if (!text) return;
     const tooLong = messageLengthProblem(text);
     if (tooLong) {
@@ -712,7 +721,8 @@ function Conversation({
                 {editing?.id === message.id ? (
                   <MessageEditor value={editing.text} saving={editing.saving} error={editing.error}
                     onChange={(text) => setEditing((current) => current && { ...current, text, error: undefined })}
-                    onSave={() => void saveEdit()} onCancel={() => setEditing(undefined)} />
+                    onSave={(files) => void saveEdit(files)} onCancel={() => setEditing(undefined)}
+                    onError={(detail) => setEditing((current) => current && { ...current, error: detail || undefined })} />
                 ) : commandApproval ? (
                   <CommandApprovalCard approval={commandApproval} requestId={message.id} blocked={blocked}
                     onResolve={onResolveCommandApproval} />
@@ -870,7 +880,6 @@ function Conversation({
               if (failed) void retry(failed.id, failed.text);
             }}>{retrying ? "Trying again…" : "Try again"}</button>}</p> : null}
         {error && !shownInConversation(error) ? <p className="chat-error" role="alert">{error}</p> : null}
-        {drop.uploading > 0 && <p className="chat-disabled" role="status">Attaching {drop.uploading} file{drop.uploading === 1 ? "" : "s"}…</p>}
         <div ref={composerBox} className="chat-composer-box" {...drop.dropProps}>
           <div className="chat-composer-input">
             <span className="chat-input-prompt" aria-hidden="true">&gt;</span>
@@ -881,6 +890,7 @@ function Conversation({
             {assist.menu}
           </div>
           <div className="chat-composer-actions">
+            <AttachmentPills files={drop.files} uploading={drop.uploading} onRemove={drop.remove} disabled={blocked} />
             {modelPicker}
             {onSteer && <label className="chat-steer-toggle">
               <input type="checkbox" role="switch" aria-label="Steer active turn" checked={steerEnabled}

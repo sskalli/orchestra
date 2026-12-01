@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, rm, writeFile } from "node:fs/promises";
 import type { IncomingMessage } from "node:http";
-import { join } from "node:path";
+import { join, relative, sep } from "node:path";
 
 /** Limits for files dropped into a composer. The browser checks them first; the server enforces them. */
 export const attachmentLimits = { maxFiles: 10, maxFileBytes: 25 * 1024 * 1024 } as const;
@@ -55,6 +55,8 @@ export async function readAttachmentBody(request: IncomingMessage) {
     request.on("data", onData);
     request.once("end", () => resolve());
     request.once("error", reject);
+    // A client that disconnects mid-upload emits only "close"; settling twice is harmless.
+    request.once("close", () => reject(new Error("The upload was interrupted.")));
   });
   if (size > attachmentLimits.maxFileBytes) throw new AttachmentTooLarge();
   return Buffer.concat(chunks);
@@ -75,4 +77,17 @@ export async function saveAttachment(root: string, name: string, body: Buffer) {
     throw error;
   }
   return path;
+}
+
+/**
+ * Deletes a file stored by `saveAttachment`, with its folder. Only a path shaped like `<root>/<id>/<name>` that names
+ * a regular file is touched, so a request can never remove anything else. Returns whether a file was deleted.
+ */
+export async function deleteAttachment(root: string, path: string) {
+  const parts = relative(root, path).split(sep);
+  if (parts.length !== 2 || !/^[0-9a-f-]{36}$/.test(parts[0]) || parts[1] === ".." || join(root, ...parts) !== path) return false;
+  const info = await lstat(path).catch(() => undefined);
+  if (!info?.isFile()) return false;
+  await rm(join(root, parts[0]), { recursive: true, force: true });
+  return true;
 }

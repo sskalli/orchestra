@@ -220,6 +220,12 @@ function WorkspaceView({ snapshot, connected, mode, signals }: { snapshot: Snaps
   function changeProjectFilter(next: ProjectFilter) {
     setSavedProjectFilter(next);
     preferences.writeProjectFilter(next);
+    // The open chat closes when its task leaves the map. Opening a hidden task from the Inbox still works afterwards.
+    const open = agents.find((agent) => agent.id === selectedId);
+    if (open && !open.archivedAt && !newTaskOpen &&
+        !filterAgentsByProject(agents.filter((agent) => !agent.archivedAt), next).some((agent) => agent.id === open.id)) {
+      select(null);
+    }
   }
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [newTaskOpen, setNewTaskOpen] = useState(false);

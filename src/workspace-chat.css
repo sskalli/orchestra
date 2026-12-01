@@ -606,7 +606,7 @@
 .workspace-chat .chat-icon-button:disabled { color: var(--text-muted); }
 .chat-message-actions .chat-icon-button[aria-disabled="true"] { color: var(--text-muted); cursor: not-allowed; }
 
-/* Editing a sent message in place. */
+/* Editing a sent message in place; the text matches the composer's. */
 .chat-message-editor { display: grid; gap: 8px; }
 .chat-message-editor textarea {
   width: 100%;
@@ -618,8 +618,12 @@
   background: var(--panel-header-bg);
   color: var(--text-primary);
   font: inherit;
+  font-size: .74rem;
   line-height: 1.5;
 }
 .chat-message-editor textarea:focus-visible { outline: 1px solid #b3b3b3; outline-offset: 1px; }
-.chat-message-editor-note { margin: 0; color: var(--text-secondary); font-size: .68rem; }
-.chat-message-editor-actions { display: flex; justify-content: flex-end; gap: 6px; }
+.chat-message-editor[data-dropping] textarea { border-style: dashed; border-color: var(--text-muted); }
+.chat-message-editor p.chat-message-editor-note { margin: 0; color: var(--text-secondary); font-size: .657rem; }
+.chat-message-editor-footer { display: flex; align-items: flex-end; gap: 8px; }
+.chat-message-editor-actions { display: flex; flex: none; gap: 6px; margin-left: auto; }
+.chat-message-editor-actions .chat-steer { margin: 0; }

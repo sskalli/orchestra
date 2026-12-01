@@ -136,7 +136,7 @@ export function modelOptions(models: ProviderModel[]): ModelOption[] {
       .filter((alias): alias is string => typeof alias === "string" && alias.length > 0 && alias !== id);
     options.push({
       id,
-      label: entry.displayName || id || "Default",
+      label: entry.displayName?.replace(/\s*\(recommended\)\s*$/i, "") || id || "Default",
       ...(entry.description ? { description: entry.description } : {}),
       ...(aliases.length ? { aliases: [...new Set(aliases)] } : {}),
       efforts,
