@@ -161,13 +161,3 @@ test("a queued message can be edited or deleted until it is sent", async (t) => 
   const sent = task().messages.find(({ text }) => text === "Keep, edited")!;
   await assert.rejects(runtime.command({ type: "deleteQueuedMessage", agentId, messageId: sent.id }), /already sent/);
 });
-
-test("subagents get a stored color and tasks can pick or reset theirs", async (t) => {
-  const { runtime, agentId, task } = await setup(t);
-  assert.equal(task().color, undefined, "main chats use the default green");
-  await runtime.command({ type: "setColor", agentId, color: "#AD7BFF" });
-  assert.equal(task().color, "#ad7bff");
-  await assert.rejects(runtime.command({ type: "setColor", agentId, color: "red; background: url(x)" }), /Choose a color/);
-  await runtime.command({ type: "setColor", agentId, color: null });
-  assert.equal(task().color, undefined);
-});

@@ -586,7 +586,10 @@ export function WorkspaceCanvas({
           {layout.teams.flatMap((team, index) => Array.from({ length: team.depth }, (_, ring) => (
             <circle key={`${index}-${ring}`} cx={team.x} cy={team.y} r={radiusAt(ring + 1)} />
           )))}
-          {[...links].map(([id, [child, parent]]) => <line key={id} x1={child.x} y1={child.y} x2={parent.x} y2={parent.y} />)}
+          {[...links].map(([id, [child, parent]]) => <g key={id} className="swarm-link">
+            <line className="swarm-link-halo" x1={child.x} y1={child.y} x2={parent.x} y2={parent.y} />
+            <line x1={child.x} y1={child.y} x2={parent.x} y2={parent.y} />
+          </g>)}
           {signals.map((signal) => {
             const sender = positions.get(signal.senderId);
             const recipient = positions.get(signal.recipientId);

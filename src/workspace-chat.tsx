@@ -1,6 +1,6 @@
 import { OrbitSpinner } from "./workspace-orbit-spinner.tsx";
 import { needsUserInput } from "./workspace-status.ts";
-import { agentAppearance, agentPalette, taskColor } from "./workspace-agent-appearance.ts";
+import { agentAppearance } from "./workspace-agent-appearance.ts";
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent, PointerEvent, ReactNode } from "react";
 import { LuArrowUp, LuEllipsis, LuPencil, LuSquare, LuTrash2 } from "react-icons/lu";
@@ -39,8 +39,6 @@ type ChatProps = {
   onEditMessage?: (messageId: string, text: string) => Promise<void>;
   /** Removes a message that is still waiting in the queue. */
   onDeleteQueuedMessage?: (messageId: string) => Promise<void>;
-  /** Sets the node and chat color; null goes back to the default. */
-  onColorChange?: (color: string | null) => Promise<void>;
   onCancel?: () => Promise<void>;
   onResolveCommandApproval?: ResolveCommandApproval;
   /** Clears a pending product question by hand. */
@@ -176,37 +174,6 @@ function CommandApprovalCard({ approval, requestId, blocked, onResolve, context 
   );
 }
 
-/** Swatches and a custom color for the agent's node. Main chats can go back to the default green. */
-function ColorChoice({ color, defaultColor, onChange }: { color: string; defaultColor?: string; onChange: (color: string | null) => void }) {
-  const swatches = defaultColor ? [defaultColor, ...agentPalette] : agentPalette;
-  const custom = useRef<HTMLInputElement>(null);
-  const change = useRef(onChange);
-  change.current = onChange;
-  // The native change event fires once the picker closes, not for every step while dragging.
-  useEffect(() => {
-    const input = custom.current;
-    const commit = () => { if (input) change.current(input.value); };
-    input?.addEventListener("change", commit);
-    return () => input?.removeEventListener("change", commit);
-  }, []);
-  useEffect(() => { if (custom.current) custom.current.value = color; }, [color]);
-  return (
-    <div className="chat-color-choice" role="group" aria-label="Color">
-      <span>Color</span>
-      <div>
-        {swatches.map((swatch) => (
-          <button key={swatch} type="button" className="chat-color-swatch" style={{ background: swatch }}
-            aria-label={swatch === defaultColor ? "Default green" : `Color ${swatch}`} aria-pressed={swatch === color}
-            onClick={() => onChange(swatch === defaultColor ? null : swatch)} />
-        ))}
-        <label className="chat-color-custom" title="Custom color">
-          <input ref={custom} type="color" aria-label="Custom color" defaultValue={color} />
-        </label>
-      </div>
-    </div>
-  );
-}
-
 /** Some providers send the agent's explanation just after its request; a pending card shows it once it arrives. */
 function laterReply(messages: WorkspaceMessage[], request: WorkspaceMessage) {
   for (const entry of messages.slice(messages.indexOf(request) + 1)) {
@@ -297,7 +264,7 @@ function MessageEditor({ value, saving, error, onChange, onSave, onCancel, onErr
 }
 
 function Conversation({
-  agent, projectLabel, repositoryScope, modelLabel, usageLabel, draft: initialDraft, composerHeight, onComposerHeightChange, onDraftInput, onDraftChange, onDraftRestore, onSend, onSteer, onEditMessage, onDeleteQueuedMessage, onColorChange, onCancel, onResumeQueue, onClose,
+  agent, projectLabel, repositoryScope, modelLabel, usageLabel, draft: initialDraft, composerHeight, onComposerHeightChange, onDraftInput, onDraftChange, onDraftRestore, onSend, onSteer, onEditMessage, onDeleteQueuedMessage, onCancel, onResumeQueue, onClose,
   disabled, disabledReason, providerNotice, focusMessageId, focusRequest, onOpenAgent, onLifecycle, onRename, onResolveCommandApproval, onResolveProductQuestion, modelPicker, headerActions,
 }: ChatProps) {
   const transcript = useRef<HTMLDivElement>(null);
@@ -397,7 +364,7 @@ function Conversation({
   const [cancelling, setCancelling] = useState(false);
   const [resumingQueue, setResumingQueue] = useState(false);
   const [error, setError] = useState("");
-  const { displayName, color: agentColor } = agentAppearance(agent, !agent.parentId);
+  const { displayName } = agentAppearance(agent);
   const title = useRef<HTMLHeadingElement>(null);
   const renameInput = useRef<HTMLInputElement>(null);
   const renameErrorId = useId();
@@ -882,9 +849,6 @@ function Conversation({
                 .map((message) => message.id)));
               pinToBottom.current = true;
             }}>Clear chat</button>
-            {onColorChange && <ColorChoice color={agentColor} defaultColor={agent.nativeChild ? undefined : taskColor}
-              onChange={(color) => void onColorChange(color).catch((failure) =>
-                setError(failure instanceof Error ? failure.message : "The color could not be changed."))} />}
             {onLifecycle && <>
               <button type="button" disabled={agent.lifecycleBusy} onClick={() => {
                 setActionsOpen(false);

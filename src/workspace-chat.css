@@ -593,15 +593,6 @@
   background: transparent; text-align: left; font-size: .68rem;
 }
 .chat-lifecycle-menu > div button:not(.interface-icon-button):not(:disabled):hover { background: var(--sw-control-hover); color: var(--text-primary); }
-.chat-color-choice { padding: 6px 8px; font-size: .68rem; border-top: 1px solid var(--sw-line); margin-top: 3px; }
-.chat-color-choice > span { display: block; margin-bottom: 5px; color: var(--sw-muted); }
-.chat-color-choice > div { display: flex; flex-wrap: wrap; gap: 5px; }
-.chat-lifecycle-menu > div .chat-color-choice button.chat-color-swatch {
-  width: 16px; height: 16px; padding: 0; border-radius: 50%; border: 1px solid #0008;
-}
-.chat-lifecycle-menu > div .chat-color-choice button.chat-color-swatch[aria-pressed="true"] { outline: 2px solid var(--text-primary); outline-offset: 1px; }
-.chat-color-custom { display: inline-flex; width: 16px; height: 16px; border-radius: 50%; overflow: hidden; border: 1px dashed var(--sw-muted); cursor: pointer; }
-.chat-color-custom input { width: 28px; height: 28px; margin: -6px; padding: 0; border: 0; background: none; cursor: pointer; }
 .chat-native-child,
 .chat-archive-notice {
   flex: none; margin: 0; padding: 10px 16px; border-bottom: 1px solid var(--sw-line);

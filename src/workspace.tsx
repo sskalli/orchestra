@@ -572,7 +572,6 @@ function WorkspaceView({ snapshot, connected, mode, signals }: { snapshot: Snaps
         ? (messageId, text) => send({ type: "editMessage", agentId: agent.id, messageId, text }) : undefined}
       onDeleteQueuedMessage={agent.directTask && !agent.nativeChild
         ? (messageId) => send({ type: "deleteQueuedMessage", agentId: agent.id, messageId }) : undefined}
-      onColorChange={(color) => send({ type: "setColor", agentId: agent.id, color })}
       onCancel={() => send({ type: "cancel", agentId: agent.id })}
       onResumeQueue={() => send({ type: "resumeQueue", agentId: agent.id })}
       onClose={() => closeAgent(true)}
