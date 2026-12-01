@@ -83,7 +83,9 @@ test("Claude reads attachments without asking, but nothing else nearby", async (
   writeFileSync(join(base, "outside", "secret.txt"), "x");
   symlinkSync(join(base, "outside"), join(root, "link"));
   assert.equal((await handler("Read", { file_path: join(root, "link", "secret.txt") }, { signal, agentID: "a" })).behavior, "deny");
-  assert.deepEqual(asked, ["item/commandExecution/requestApproval", "item/fileChange/requestApproval"]);
+  // The climbing pattern and the symlinked read fall back to the normal approval, which declines here.
+  assert.deepEqual(asked, ["item/commandExecution/requestApproval", "item/fileChange/requestApproval",
+    "item/commandExecution/requestApproval", "item/commandExecution/requestApproval"]);
 });
 
 test("the attachments endpoint stores a file from the workspace page and returns its path", async (t) => {
