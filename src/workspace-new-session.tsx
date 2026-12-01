@@ -3,7 +3,7 @@ import { UnknownCommandOutcome } from "./workspace-commands.ts";
 import { messageLengthProblem } from "./workspace-chat-recovery.ts";
 import { applyTextEdit, useComposerAssist } from "./workspace-composer.tsx";
 import { continueList } from "./workspace-composer-text.ts";
-import { useFileDrop } from "./workspace-file-drop.tsx";
+import { AttachmentPills, useFileDrop, withAttachments } from "./workspace-file-drop.tsx";
 import { ModelPicker } from "./workspace-model-picker.tsx";
 import type { ModelChange } from "./workspace-model-picker.tsx";
 import { chooseModelSettings } from "./workspace-models.ts";
@@ -32,7 +32,7 @@ export function NewSessionComposer({ open, blocked, projects, onCancel, onCreate
   const [error, setError] = useState("");
   const [unknownOutcome, setUnknownOutcome] = useState(false);
   const assist = useComposerAssist({ textarea: prompt, anchor: prompt, value: text, projectIds, disabled: pending || !open });
-  const drop = useFileDrop({ textarea: prompt, disabled: pending || !open, onError: setError });
+  const drop = useFileDrop({ disabled: pending || !open, onError: setError, scope: "new-session" });
 
   useEffect(() => {
     if (open) prompt.current?.focus();
@@ -51,11 +51,13 @@ export function NewSessionComposer({ open, blocked, projects, onCancel, onCreate
   function cancel() {
     if (pending) return;
     reset();
+    drop.clear();
     onCancel();
   }
 
   async function submit() {
-    const firstMessage = text.trim();
+    const typed = text.trim();
+    const firstMessage = withAttachments(typed, drop.files);
     if (pending || blocked || unknownOutcome || !firstMessage) return;
     const tooLong = messageLengthProblem(firstMessage);
     if (tooLong) {
@@ -67,12 +69,13 @@ export function NewSessionComposer({ open, blocked, projects, onCancel, onCreate
     try {
       let agentId = createdId;
       if (!agentId) {
-        const title = name.trim() || firstMessage.split("\n", 1)[0].slice(0, 60).trimEnd();
+        const title = name.trim() || (typed || drop.files[0].name).split("\n", 1)[0].slice(0, 60).trimEnd();
         agentId = await onCreate(title, projectIds, modelChoice);
         setCreatedId(agentId);
       }
       await onSend(agentId, firstMessage);
       reset();
+      drop.clear();
       onStarted(agentId);
     } catch (error) {
       if (error instanceof UnknownCommandOutcome) {
@@ -97,9 +100,10 @@ export function NewSessionComposer({ open, blocked, projects, onCancel, onCreate
       <button type="button" className="chat-icon-button" aria-label="Close new session" onClick={cancel} disabled={pending}>×</button>
     </header>
     <form onSubmit={(event) => { event.preventDefault(); void submit(); }}>
-      <label className="new-session-field" {...drop.dropProps}>First message
+      <div className="new-session-field" {...drop.dropProps}>
+      <label className="new-session-field">First message
         <textarea ref={prompt} rows={6} placeholder="What would you like to work on?" enterKeyHint="enter" {...assist.inputProps}
-          value={text} onChange={(event) => setText(event.target.value)} disabled={pending} required
+          value={text} onChange={(event) => setText(event.target.value)} disabled={pending} required={!drop.files.length}
           onBlur={assist.onBlur} onKeyDown={(event) => {
             if (assist.handleKey(event) || event.key !== "Enter") return;
             // Enter adds a line (continuing a list item); Ctrl or Cmd+Enter starts the session.
@@ -116,8 +120,9 @@ export function NewSessionComposer({ open, blocked, projects, onCancel, onCreate
             applyTextEdit(event.currentTarget, edit);
           }} />
       </label>
+      <AttachmentPills files={drop.files} uploading={drop.uploading} onRemove={drop.remove} disabled={pending || Boolean(createdId)} />
+      </div>
       {assist.menu}
-      {drop.uploading > 0 && <p role="status">Attaching {drop.uploading} file{drop.uploading === 1 ? "" : "s"}…</p>}
       <label className="new-session-field">Session name <span>(optional)</span>
         <input value={name} placeholder="Uses the first line of your message" maxLength={60}
           onChange={(event) => setName(event.target.value)} disabled={pending || Boolean(createdId)} />
@@ -142,7 +147,7 @@ export function NewSessionComposer({ open, blocked, projects, onCancel, onCreate
       {error && <p className="new-session-error" role="alert">{error}</p>}
       <footer>
         <button type="button" onClick={cancel} disabled={pending}>Cancel</button>
-        <button type="submit" disabled={blocked || pending || unknownOutcome || !text.trim()}
+        <button type="submit" disabled={blocked || pending || unknownOutcome || (!text.trim() && !drop.files.length)}
           title={startShortcut}>
           {pending ? "Sending…" : createdId ? "Retry message" : "Start session"}
         </button>

@@ -1,7 +1,8 @@
-// Dropping files on a composer: each file is uploaded to the local server and its stored path is inserted at the caret.
-import { useRef, useState } from "react";
-import type { DragEvent, RefObject } from "react";
-import { applyTextEdit } from "./workspace-composer.tsx";
+// Dropping files on a composer: each file is uploaded to the local server and shown as a pill; sending adds the stored paths to the message.
+import { useEffect, useRef, useState } from "react";
+import type { DragEvent } from "react";
+import { LuFile, LuX } from "react-icons/lu";
+import "./workspace-file-drop.css";
 
 /** Mirrors attachmentLimits in workspace-attachments.ts, so oversized drops fail before uploading. */
 const maxFiles = 10;
@@ -32,57 +33,69 @@ async function upload(file: File) {
   return body.path;
 }
 
+export type AttachedFile = { path: string; name: string };
+
 /** Wraps a path in inline code, with a longer fence when the path itself contains backticks. */
 function pathReference(path: string) {
   const fence = "`".repeat(Math.max(0, ...[...path.matchAll(/`+/g)].map(([run]) => run.length)) + 1);
   return fence.length > 1 ? `${fence} ${path} ${fence}` : `${fence}${path}${fence}`;
 }
 
+/** The message as the agent receives it: the typed text, then one stored path per attached file. */
+export function withAttachments(text: string, files: readonly AttachedFile[]) {
+  if (!files.length) return text;
+  const paths = files.map(({ path }) => pathReference(path)).join("\n");
+  return text.trim() ? `${text.trimEnd()}\n\n${paths}` : paths;
+}
+
+// Pills survive switching chats within the page, so a composer's files are kept by scope until sent or removed.
+const keptFiles = new Map<string, AttachedFile[]>();
+
 /**
- * Lets a textarea's surrounding element accept dropped files. Spread `dropProps` on the drop target and style it
+ * Lets an element accept dropped files and tracks them as pills. Spread `dropProps` on the drop target and style it
  * with `data-dropping`. Errors go to `onError`; an empty string clears a previous drop error.
+ * `scope` keeps the files while the composer is unmounted, such as when another chat is open.
  */
-export function useFileDrop({ textarea, disabled, onError }: {
-  textarea: RefObject<HTMLTextAreaElement | null>;
+export function useFileDrop({ disabled, onError, scope }: {
   disabled?: boolean;
   onError: (message: string) => void;
+  scope?: string;
 }) {
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(0);
+  const [files, setFiles] = useState<AttachedFile[]>(() => (scope && keptFiles.get(scope)) || []);
+  const filesRef = useRef(files);
+  filesRef.current = files;
   const depth = useRef(0);
 
-  async function attach(files: File[]) {
-    if (files.length > maxFiles) {
-      onError(`Drop at most ${maxFiles} files at a time.`);
+  useEffect(() => {
+    if (!scope) return;
+    if (files.length) keptFiles.set(scope, files);
+    else keptFiles.delete(scope);
+  }, [scope, files]);
+
+  async function attach(dropped: File[]) {
+    if (filesRef.current.length + dropped.length > maxFiles) {
+      onError(`Attach at most ${maxFiles} files to one message.`);
       return;
     }
-    const tooLarge = files.find((file) => file.size > maxFileBytes);
+    const tooLarge = dropped.find((file) => file.size > maxFileBytes);
     if (tooLarge) {
       onError(`${tooLarge.name} is larger than ${maxFileBytes / 1024 / 1024} MB.`);
       return;
     }
     onError("");
-    setUploading((count) => count + files.length);
-    const paths: string[] = [];
+    setUploading((count) => count + dropped.length);
     try {
-      for (const file of files) {
-        paths.push(await upload(file));
+      for (const file of dropped) {
+        const path = await upload(file);
         setUploading((count) => count - 1);
+        setFiles((current) => [...current, { path, name: path.split(/[\\/]/).pop() || file.name }]);
       }
     } catch (error) {
       onError(error instanceof Error ? error.message : "The files could not be attached.");
-    } finally {
-      setUploading((count) => Math.max(0, count - (files.length - paths.length)));
+      setUploading(0);
     }
-    const element = textarea.current;
-    if (!paths.length || !element || element.disabled) return;
-    const start = element.selectionStart;
-    const before = element.value.slice(0, start);
-    const after = element.value.slice(element.selectionEnd);
-    const text = (before && !/\s$/.test(before) ? "\n" : "") + paths.map(pathReference).join("\n") +
-      (after && !/^\s/.test(after) ? "\n" : "");
-    const end = start + text.length;
-    applyTextEdit(element, { start, end: element.selectionEnd, text, selectionStart: end, selectionEnd: end });
   }
 
   const active = !disabled;
@@ -114,5 +127,30 @@ export function useFileDrop({ textarea, disabled, onError }: {
     },
   };
 
-  return { dropProps, uploading };
+  return {
+    dropProps, uploading, files,
+    remove: (path: string) => setFiles((current) => current.filter((file) => file.path !== path)),
+    clear: () => setFiles([]),
+  };
+}
+
+/** One pill per attached file, styled like the model picker. Hovering the file icon turns it into a remove button. */
+export function AttachmentPills({ files, uploading, onRemove, disabled }: {
+  files: readonly AttachedFile[];
+  uploading?: number;
+  onRemove: (path: string) => void;
+  disabled?: boolean;
+}) {
+  if (!files.length && !uploading) return null;
+  return <ul className="chat-attachments" aria-label="Attached files">
+    {files.map(({ path, name }) => <li key={path} className="chat-attachment" title={path}>
+      <button type="button" className="chat-attachment-remove" aria-label={`Remove ${name}`} disabled={disabled}
+        onClick={() => onRemove(path)}>
+        <LuFile className="chat-attachment-file" aria-hidden="true" strokeWidth={1.5} />
+        <LuX className="chat-attachment-x" aria-hidden="true" strokeWidth={1.5} />
+      </button>
+      <span>{name}</span>
+    </li>)}
+    {uploading ? <li className="chat-attachment-status" role="status">Attaching {uploading} file{uploading === 1 ? "" : "s"}…</li> : null}
+  </ul>;
 }
