@@ -5,6 +5,7 @@ import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path
 import { homedir, tmpdir } from "node:os";
 import { AppServer, codexCommand, safeError, type ProviderServer } from "./app-server.ts";
 import { ClaudeAppServer, claudeProviderId } from "./claude-app-server.ts";
+import { toolCacheFolders } from "./workspace-permissions.ts";
 import type { Event, Id, Thread, Turn } from "./app-server.ts";
 import { deleteRef, describeGitActivity, forkPoint, gitCommonDirectory, listWorktrees, readRefState, snapshotCheckout } from "./workspace-git-activity.ts";
 import type { RefState } from "./workspace-git-activity.ts";
@@ -29,6 +30,8 @@ export type WorkspaceMessage = {
   createdAt?: number;
   kind?: SystemMessageKind;
   providerItemId?: string;
+  /** The provider turn this user message started; such a message can be edited, which rewinds the conversation to before it. */
+  turnId?: string;
   state?: "queued" | "streaming" | "failed" | "cancelled";
   /** A question the user resolved by hand is "resolved", without a linked answer. */
   productQuestion?: { status: "pending" | "resolved" } | { status: "answered"; answerMessageId: string };
@@ -40,6 +43,10 @@ export type ApprovalChoice = "approve" | "approveForSession" | "decline";
 export type PermissionApproval = {
   status: "pending" | "approved" | "approved-for-session" | "declined" | "expired" | "unconfirmed";
   kind?: "command" | "fileChange" | "permissions";
+  /** The engine's one-line headline for the request, used instead of the generic one for its kind. */
+  summary?: string;
+  /** The background agent that asked on the task's behalf. */
+  requestedBy?: string;
   command?: string;
   cwd?: string;
   reason?: string;
@@ -103,6 +110,7 @@ export type WorkspaceCommand =
   | { type: "resolveProductQuestion"; agentId: string; questionId: string }
   | { type: "resolveCommandApproval"; agentId: string; requestId: string; decision: ApprovalChoice }
   | { type: "send" | "steer"; agentId: string; text: string }
+  | { type: "editMessage"; agentId: string; messageId: string; text: string }
   | { type: "resumeQueue" | "cancel" | "restore" | "delete"; agentId: string }
   | { type: "rename"; agentId: string; name: string }
   | { type: "archive"; agentId: string; stopRunning?: boolean };
@@ -129,6 +137,8 @@ type AgentSession = {
   run?: Run;
   recovery?: SavedSession["run"];
   opening?: boolean;
+  /** An edited message is rewinding the provider's thread; nothing else may start a turn meanwhile. */
+  rewinding?: boolean;
   queue: WorkspaceMessage[];
   stream: Map<string, WorkspaceMessage>;
   /** What Orchestra last read from the task's repositories during the current turn. */
@@ -495,7 +505,7 @@ export class WorkspaceRuntime {
       this.usageIssue = "Usage tracking is unavailable because its local records could not be read.";
     }
     const server: ProviderServer = this.createServer?.() ?? (this.engine === "claude"
-      ? new ClaudeAppServer(this.store?.claudeJournalPath)
+      ? new ClaudeAppServer(this.store?.claudeJournalPath, undefined, { readableRoots: this.store ? [this.store.attachmentsPath] : [] })
       : new AppServer(this.state.project.path));
     this.server = server;
     server.onEvent = (event) => this.onEvent(event);
@@ -600,6 +610,7 @@ export class WorkspaceRuntime {
       await this.interrupt(session);
       return;
     }
+    if (session.rewinding) throw new Error("Wait for the edited message to be sent.");
     if (!this.available || session.agent.unavailableReason) {
       throw new Error(session.agent.unavailableReason ?? this.state.provider.message ?? "The provider is unavailable.");
     }
@@ -610,7 +621,7 @@ export class WorkspaceRuntime {
       this.drain(session);
       return;
     }
-    if (command.type !== "send" && command.type !== "steer" && command.type !== "answerProductQuestion") {
+    if (command.type !== "send" && command.type !== "steer" && command.type !== "answerProductQuestion" && command.type !== "editMessage") {
       throw new Error("Unknown workspace command.");
     }
     const text = typeof command.text === "string" ? command.text.trim() : "";
@@ -619,6 +630,10 @@ export class WorkspaceRuntime {
       ? session.agent.messages.find(({ id }) => id === command.questionId) : undefined;
     const tooLong = messageLengthProblem(text, question ? messageLength(this.answerPrefix(question.text)) : 0);
     if (tooLong) throw new Error(tooLong);
+    if (command.type === "editMessage") {
+      await this.editMessage(session, command.messageId, text);
+      return;
+    }
     if (command.type === "steer") {
       await this.steer(session, text);
       return;
@@ -656,6 +671,42 @@ export class WorkspaceRuntime {
       session.queue.push(answer);
     }
     if (!this.drain(session)) this.update(session);
+  }
+
+  /**
+   * Rewinds the conversation to just before a user message that started a turn, then sends the edited text as a new
+   * turn. The provider drops that turn and every later one from the thread; files on disk are not reverted.
+   */
+  private async editMessage(session: AgentSession, messageId: string, text: string) {
+    const original = session.agent.messages.find(({ id }) => id === messageId);
+    if (!session.agent.directTask || original?.role !== "user" || !original.turnId) {
+      throw new Error("Only a message you sent that started a turn can be edited.");
+    }
+    if (session.run || session.queue.length || session.opening) {
+      throw new Error("Wait for the current turn and queued messages to finish before editing a message.");
+    }
+    session.rewinding = true;
+    try {
+      if (!this.demo) await this.server!.call("thread/revert", { threadId: session.threadId, beforeTurnId: original.turnId });
+    } catch (error) {
+      throw new Error(`${this.engineName} could not rewind the conversation, so nothing changed. ${errorText(error)}`);
+    } finally {
+      session.rewinding = false;
+    }
+    const messages = session.agent.messages;
+    const index = messages.indexOf(original);
+    if (index < 0 || !this.isActive(session)) throw new Error("This conversation changed while the message was being edited.");
+    const removed = new Set(messages.splice(index).map(({ id }) => id));
+    // A question whose answer was removed is open again; the edited message may answer it.
+    for (const entry of messages) {
+      if (entry.productQuestion?.status === "answered" && removed.has(entry.productQuestion.answerMessageId)) {
+        entry.productQuestion = { status: "pending" };
+      }
+    }
+    session.agent.status = "idle";
+    const next = message("user", text);
+    messages.push(next);
+    await this.enqueue(session, next);
   }
 
   /** A turn kept open only for background subagents takes new messages now instead of queueing them behind the subagents. */
@@ -1259,7 +1310,11 @@ export class WorkspaceRuntime {
       cwd: roots[0] ?? tmpdir(),
       ...(roots.length ? { runtimeWorkspaceRoots: roots } : { environments: [] }),
       sandboxPolicy: writable.length
-        ? { type: "workspaceWrite", writableRoots: writable, networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false }
+        // Codex can only turn the network fully on or off, so repository tasks get it on; Claude ignores this flag and
+        // allows only the repositories' Git remotes and package registries. Codex also writes the tool caches, which
+        // Claude adds to its own sandbox without making them folders its file tools may edit.
+        ? { type: "workspaceWrite", writableRoots: this.engine === "codex" ? [...new Set([...writable, ...toolCacheFolders()])] : writable,
+          networkAccess: true, excludeTmpdirEnvVar: false, excludeSlashTmp: false }
         : { type: "readOnly", networkAccess: false },
     };
   }
@@ -1357,6 +1412,7 @@ export class WorkspaceRuntime {
       return;
     }
     if (this.demo) {
+      next.turnId = randomUUID();
       this.scheduleDemo(session, run);
       return;
     }
@@ -1381,6 +1437,7 @@ export class WorkspaceRuntime {
         additionalContext: { ...this.pendingQuestionContext(session, next), ...this.concurrencyContext(neighbours) },
       });
       session.freshThread = false;
+      next.turnId ??= turn.id;
       if (session.threadId) this.trackTurn(session, session.threadId, turn.id, next);
       if (session.run === run) {
         run.turn ??= turn;
@@ -1595,6 +1652,17 @@ export class WorkspaceRuntime {
     this.publish();
   }
 
+  /** The task a subagent works for, through any subagents in between. */
+  private taskOf(session: AgentSession) {
+    let owner: AgentSession | undefined = session;
+    const visited = new Set<string>();
+    while (owner?.agent.nativeChild && owner.agent.parentId && !visited.has(owner.agent.id)) {
+      visited.add(owner.agent.id);
+      owner = this.sessions.get(owner.agent.parentId);
+    }
+    return owner?.agent.directTask ? owner : undefined;
+  }
+
   private onNativeEvent(session: AgentSession, method: string, params: Event["params"]) {
     if (session.agent.archivedAt) return;
     if (method === "turn/started" || method === "turn/completed" || method === "thread/tokenUsage/updated") {
@@ -1623,6 +1691,15 @@ export class WorkspaceRuntime {
       return;
     }
     const item = params.item;
+    if (method === "item/started" && item?.type === "fileChange" && item.id && Array.isArray(item.changes)) {
+      // A subagent's file change is approved on its task's card, which must list the files.
+      const run = this.taskOf(session)?.run;
+      const files = item.changes.map((change) => change?.path);
+      if (run && files.length <= 200 && files.every((path) => typeof path === "string")) {
+        (run.fileChanges ??= new Map()).set(item.id, files as string[]);
+      }
+      return;
+    }
     if (method === "item/agentMessage/delta" && params.itemId) {
       const { delta } = params as typeof params & { delta?: string };
       if (typeof delta !== "string") return;
@@ -1637,6 +1714,10 @@ export class WorkspaceRuntime {
     } else if (method === "item/completed" && item?.type === "agentMessage" && typeof item.text === "string") {
       this.recordNativeReply(session, item.id, item.text);
       this.publish();
+    } else if (method === "item/completed" && item?.type === "commandExecution") {
+      // A subagent's command may have committed or added a worktree for its task.
+      const task = this.taskOf(session);
+      if (task) this.scheduleGitCheck(task);
     }
   }
 
@@ -1646,8 +1727,9 @@ export class WorkspaceRuntime {
       return;
     }
     const session = params.threadId ? this.threadSessions.get(params.threadId) : undefined;
-    if (method === "serverRequest/resolved" && session?.run && params.requestId !== undefined) {
-      const approval = session.run.commandApprovals?.get(params.requestId)?.message.commandApproval;
+    const approvalRun = session?.agent.nativeChild ? this.taskOf(session)?.run : session?.run;
+    if (method === "serverRequest/resolved" && approvalRun && params.requestId !== undefined) {
+      const approval = approvalRun.commandApprovals?.get(params.requestId)?.message.commandApproval;
       if (approval?.status === "pending") {
         approval.status = "expired";
         this.publish();
@@ -1713,6 +1795,7 @@ export class WorkspaceRuntime {
     if (method === "turn/started" && params.turn && !session.run.turn) {
       session.freshThread = false;
       session.run.turn = params.turn;
+      session.run.message.turnId ??= params.turn.id;
       this.update(session);
     }
     if (method === "turn/completed" && params.turn && (!session.run.turn || params.turn.id === session.run.turn.id)) {
@@ -1776,6 +1859,11 @@ export class WorkspaceRuntime {
 
   private approvalOffer(method: string, params: Event["params"], run: Run | undefined): ApprovalOffer | undefined {
     const reason = typeof params.reason === "string" && params.reason.trim() ? params.reason.trim().slice(0, 2400) : undefined;
+    const label = (value: unknown, limit: number) =>
+      typeof value === "string" && value.trim() && !unsafeDisplayText.test(value) ? value.trim().slice(0, limit) : undefined;
+    const summary = label(params.summary, 200);
+    const requestedBy = label(params.requestedBy, 200);
+    const described = { ...(summary ? { summary } : {}), ...(requestedBy ? { requestedBy } : {}) };
     const cwd = typeof params.cwd === "string" && isAbsolute(params.cwd) ? params.cwd : undefined;
     if (method === "item/commandExecution/requestApproval") {
       const { command } = params;
@@ -1793,7 +1881,7 @@ export class WorkspaceRuntime {
       const network = networkHost(params.networkApprovalContext) ??
         (extra.network ? "Network access" : undefined);
       return { responses, view: {
-        kind: "command", command, cwd, reason, ...extra.paths, ...(network ? { network } : {}),
+        kind: "command", ...described, command, cwd, reason, ...extra.paths, ...(network ? { network } : {}),
         ...(decline.stopsTurn ? { declineStopsTurn: true } : {}),
       } };
     }
@@ -1807,7 +1895,7 @@ export class WorkspaceRuntime {
       return {
         responses: { approve: { decision: "accept" }, decline: { decision: "decline" },
           ...(offered.includes("acceptForSession") ? { approveForSession: { decision: "acceptForSession" } } : {}) },
-        view: { kind: "fileChange", reason, ...(files?.length ? { files } : {}), ...(grantRoot ? { writePaths: [grantRoot] } : {}) },
+        view: { kind: "fileChange", ...described, reason, ...(files?.length ? { files } : {}), ...(grantRoot ? { writePaths: [grantRoot] } : {}) },
       };
     }
     if (method === "item/permissions/requestApproval") {
@@ -1829,19 +1917,23 @@ export class WorkspaceRuntime {
     return undefined;
   }
 
-  private receiveApproval(id: Id, method: string, session: AgentSession | undefined, params: Event["params"]) {
+  private receiveApproval(id: Id, method: string, asker: AgentSession | undefined, params: Event["params"]) {
+    // A subagent's request is shown on its task's card, naming the subagent, while that task's turn runs.
+    const child = asker?.agent.nativeChild ? asker : undefined;
+    const session = child ? this.taskOf(child) : asker;
     const run = session?.run;
     if (run?.commandApprovals?.has(id)) return;
-    const offer = this.approvalOffer(method, params, run);
+    const offer = this.approvalOffer(method, child ? { ...params, requestedBy: params.requestedBy ?? child.agent.name } : params, run);
     const decline = offer?.responses.decline ?? (method === "item/permissions/requestApproval"
       ? { permissions: {}, scope: "turn" }
       : method === "item/commandExecution/requestApproval" ? commandDecline(params).response : { decision: "decline" });
-    if (!offer || !session?.agent.directTask || !this.isActive(session) || !run?.turn || run.turn.id !== params.turnId ||
+    if (!offer || !session?.agent.directTask || !this.isActive(session) || !run?.turn || (!child && run.turn.id !== params.turnId) ||
         run.interrupting || !params.itemId || this.storageFailed || !this.available) {
       this.server!.reply(id, decline);
-      if (session && this.isActive(session) && (session.agent.directTask || session.agent.nativeChild)) {
-        session.agent.messages.push(message("system", session.agent.nativeChild
-          ? "Orchestra declined a permission request from this subagent. Ask the parent task to request access."
+      const notice = child ?? session;
+      if (notice && this.isActive(notice) && (notice.agent.directTask || notice.agent.nativeChild)) {
+        notice.agent.messages.push(message("system", child
+          ? "Orchestra declined a permission request from this subagent because its task is not running a turn that can show it."
           : "Orchestra declined a permission request it could not show for review.", "warning"));
         this.publish();
       }
@@ -1850,7 +1942,7 @@ export class WorkspaceRuntime {
     const choices = (["approve", "approveForSession", "decline"] as const).filter((choice) => offer.responses[choice]);
     const grantPaths = choices.includes("approveForSession") ? this.grantFolders(session, offer.view) : [];
     const request: WorkspaceMessage = {
-      ...message("system", approvalSummary(offer.view.kind!), "action"),
+      ...message("system", offer.view.summary ?? approvalSummary(offer.view.kind!), "action"),
       commandApproval: { status: "pending", ...offer.view, ...(grantPaths.length ? { grantPaths } : {}), choices },
     };
     (run.commandApprovals ??= new Map()).set(id, { message: request, responses: offer.responses });

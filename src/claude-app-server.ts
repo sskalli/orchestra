@@ -2,11 +2,12 @@
 // A thread is one Claude Code session; a turn is one query over a streamed input that also carries steering messages.
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
-import { createSdkMcpServer, query as claudeQuery, tool } from "@anthropic-ai/claude-agent-sdk";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { createSdkMcpServer, getSessionMessages, query as claudeQuery, tool } from "@anthropic-ai/claude-agent-sdk";
 import type { CanUseTool, EffortLevel, HookCallback, ModelInfo, Options, PermissionResult, PermissionUpdate, Query, SDKMessage, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 import type { Event, Id, ProviderServer } from "./app-server.ts";
+import { allowedHosts, explainApproval, toolCacheFolders } from "./workspace-permissions.ts";
 
 export const claudeProviderId = "claude-code";
 const toolServerName = "orchestra";
@@ -19,14 +20,26 @@ function claudeModel(model: unknown) {
 }
 
 const writeTools = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
+/** Tools that only read files, with the input field naming the file or folder they read. */
+const readTools: Readonly<Record<string, string>> = { Read: "file_path", Glob: "path", Grep: "path" };
+
+function insideRoot(root: string, path: string) {
+  const offset = relative(root, path);
+  return offset === "" || (offset !== ".." && !offset.startsWith(`..${sep}`) && !isAbsolute(offset));
+}
 
 type TurnStatus = "inProgress" | "completed" | "failed" | "interrupted";
 type JournalItem = { id: string; type: "agentMessage"; text: string };
 type JournalTurn = { id: string; status: TurnStatus; error?: { message: string }; items: JournalItem[] };
 type Tokens = { totalTokens: number; inputTokens: number; cachedInputTokens: number; outputTokens: number;
   cacheWriteInputTokens: number; reasoningOutputTokens: number };
+/**
+ * A thread is one Claude Code session, whose ID is the thread ID unless a rewind to the first prompt started a new one.
+ * After a rewind, `resumeAt` is the last kept session entry: the next query resumes there, dropping what followed.
+ */
 type JournalThread = { id: string; started: boolean; parentThreadId?: string; parentTurnId?: string; nickname?: string; role?: string;
-  turns: JournalTurn[]; total?: Tokens };
+  turns: JournalTurn[]; total?: Tokens; sessionId?: string; resumeAt?: string };
+type SessionMessages = (sessionId: string) => Promise<{ uuid: string }[]>;
 type ToolSpec = { name: string; description: string; inputSchema: JsonSchema };
 type JsonSchema = { type?: string; enum?: string[]; items?: JsonSchema; properties?: Record<string, JsonSchema>; required?: string[] };
 type ThreadConfig = { cwd: string; roots: string[]; instructions: string; tools: ToolSpec[]; model?: string; effort?: EffortLevel };
@@ -46,6 +59,12 @@ type Run = {
   finished: boolean;
   /** Claude ended its response while background subagents still run; the query stays open so they keep running. */
   waiting: boolean;
+  /** The turn may write its repositories (a repository task), not a read-only general chat. */
+  writeTurn: boolean;
+  /** The folder each tool call runs in, by tool use ID, as Claude Code reports it to hooks. */
+  toolFolders: Map<string, string>;
+  /** Background agents' descriptions, by Claude Code's agent ID. */
+  agentNames: Map<string, string>;
   wakeTimer?: ReturnType<typeof setTimeout>;
 };
 type QueryFunction = (params: { prompt: AsyncIterable<SDKUserMessage>; options?: Options }) => Query;
@@ -162,11 +181,18 @@ export class ClaudeAppServer implements ProviderServer {
   private readonly journalPath?: string;
   private readonly query: QueryFunction;
   private readonly wakeDelayMs: number;
+  /** Folders every turn may read without asking, such as files dropped into the composer. */
+  private readonly readableRoots: string[];
+  private readonly sessionMessages: SessionMessages;
 
-  constructor(journalPath?: string, query: QueryFunction = claudeQuery, options: { wakeDelayMs?: number } = {}) {
+  constructor(journalPath?: string, query: QueryFunction = claudeQuery,
+    options: { wakeDelayMs?: number; readableRoots?: string[]; sessionMessages?: SessionMessages } = {}) {
     this.journalPath = journalPath;
     this.query = query;
     this.wakeDelayMs = options.wakeDelayMs ?? defaultWakeDelayMs;
+    this.readableRoots = (options.readableRoots ?? []).filter(isAbsolute).map((root) => resolve(root));
+    this.sessionMessages = options.sessionMessages ??
+      ((sessionId) => getSessionMessages(sessionId, { includeSystemMessages: true }));
     this.load();
   }
 
@@ -246,6 +272,7 @@ export class ClaudeAppServer implements ProviderServer {
       case "thread/start": return this.startThread(params) as T;
       case "thread/resume": return this.resumeThread(params) as T;
       case "thread/read": return this.readThread(params.threadId) as T;
+      case "thread/revert": return this.revertThread(params) as T;
       case "turn/start": return this.startTurn(params) as T;
       case "turn/steer": return this.steer(params) as T;
       case "turn/interrupt": return this.interrupt(params) as T;
@@ -358,6 +385,39 @@ export class ClaudeAppServer implements ProviderServer {
       status: { type: running ? "active" : "idle" }, turns: thread.turns } };
   }
 
+  /**
+   * Drops the turn that `beforeTurnId` started and every later turn from the conversation Claude resumes. A turn's ID
+   * is the UUID of its prompt in the Claude Code session, so the next query resumes at the session entry before it.
+   * Only the conversation is rewound; files the dropped turns changed stay as they are.
+   */
+  private async revertThread(params: any) {
+    const thread = this.threads.get(params.threadId);
+    if (!thread || thread.parentThreadId) throw new Error("Claude has no saved session for this task.");
+    if (this.runs.has(thread.id)) throw new Error("Stop the running Claude turn before editing a message.");
+    const prompt = typeof params.beforeTurnId === "string" ? params.beforeTurnId : "";
+    let entries: { uuid: string }[];
+    try {
+      entries = thread.started ? await this.sessionMessages(thread.sessionId ?? thread.id) : [];
+    } catch (error) {
+      throw new Error(`Claude's saved session could not be read. ${error instanceof Error ? error.message : String(error)}`);
+    }
+    const index = entries.findIndex(({ uuid }) => uuid === prompt);
+    if (index < 0) throw new Error("Claude's saved session does not contain this message, so it cannot be edited.");
+    if (this.runs.has(thread.id)) throw new Error("Stop the running Claude turn before editing a message.");
+    if (index === 0) {
+      // Nothing before the first prompt is kept, so the next turn opens a new Claude Code session.
+      thread.sessionId = randomUUID();
+      thread.started = false;
+      delete thread.resumeAt;
+    } else {
+      thread.resumeAt = entries[index - 1].uuid;
+    }
+    const kept = thread.turns.findIndex(({ id }) => id === prompt);
+    if (kept >= 0) thread.turns = thread.turns.slice(0, kept);
+    this.save();
+    return { thread: { id: thread.id, turns: [] }, turnsBackwardsCursor: null, itemsBackwardsCursor: null };
+  }
+
   private userMessage(text: string, priority?: "now"): SDKUserMessage {
     return { type: "user", uuid: randomUUID(), parent_tool_use_id: null,
       message: { role: "user", content: text }, ...(priority ? { priority } : {}) } as SDKUserMessage;
@@ -403,12 +463,28 @@ export class ClaudeAppServer implements ProviderServer {
     const first = this.userMessage(this.promptText(params));
     input.push(first);
     const abort = new AbortController();
-    const turn: JournalTurn = { id: randomUUID(), status: "inProgress", items: [] };
+    // The prompt's session UUID names the turn, so a later rewind can find where the turn began.
+    const turn: JournalTurn = { id: first.uuid!, status: "inProgress", items: [] };
     const env = this.claudeEnvironment();
+    const session = thread.sessionId ?? thread.id;
+    let run: Run | undefined;
+    // Records the folder a command runs in, for its approval card.
+    const recordFolder: HookCallback = async (hook, toolUseId) => {
+      if (run && toolUseId && typeof hook.cwd === "string") run.toolFolders.set(toolUseId, hook.cwd);
+      return { continue: true };
+    };
+    // A finished command may have committed, pushed or added a worktree, so Orchestra checks Git during the turn.
+    const commandFinished: HookCallback = async (_hook, toolUseId) => {
+      if (run && !run.finished) {
+        if (toolUseId) run.toolFolders.delete(toolUseId);
+        this.emit("item/completed", { threadId: run.threadId, turnId: run.turn.id, item: { id: toolUseId ?? randomUUID(), type: "commandExecution" } });
+      }
+      return { continue: true };
+    };
     const options: Options = {
       cwd,
       additionalDirectories: [...new Set([...roots, ...writable])].filter((root) => root !== cwd),
-      ...(thread.started ? { resume: thread.id } : { sessionId: thread.id }),
+      ...(thread.started ? { resume: session, ...(thread.resumeAt ? { resumeSessionAt: thread.resumeAt } : {}) } : { sessionId: session }),
       systemPrompt: { type: "preset", preset: "claude_code", append: config.instructions + backgroundSubagentInstructions },
       ...(config.model ? { model: config.model } : {}),
       ...(config.effort ? { effort: config.effort } : {}),
@@ -420,20 +496,30 @@ export class ClaudeAppServer implements ProviderServer {
       includePartialMessages: true,
       // Load the user's Claude Code settings and CLAUDE.md, as the terminal does; the hook keeps planning turns from editing.
       settingSources: ["user", "project", "local"],
-      ...(implementation ? {} : { hooks: { PreToolUse: [{ matcher: [...writeTools].join("|"), hooks: [askBeforeEdits] }] } }),
-      sandbox: { enabled: true, failIfUnavailable: true, autoAllowBashIfSandboxed: implementation, allowUnsandboxedCommands: true },
+      hooks: {
+        PreToolUse: [{ matcher: "Bash", hooks: [recordFolder] },
+          ...(implementation ? [] : [{ matcher: [...writeTools].join("|"), hooks: [askBeforeEdits] }])],
+        PostToolUse: [{ matcher: "Bash", hooks: [commandFinished] }],
+        PostToolUseFailure: [{ matcher: "Bash", hooks: [commandFinished] }],
+      },
+      sandbox: {
+        enabled: true, failIfUnavailable: true, autoAllowBashIfSandboxed: implementation, allowUnsandboxedCommands: true,
+        // Repository tasks may reach their Git remotes and package registries, and write tool caches such as ~/.npm.
+        ...(implementation ? { network: { allowedDomains: allowedHosts(roots) }, filesystem: { allowWrite: toolCacheFolders() } } : {}),
+      },
       ...(process.env.CLAUDE_BIN ? { pathToClaudeCodeExecutable: process.env.CLAUDE_BIN } : {}),
       abortController: abort,
       env,
       stderr: (data) => { stderr = (stderr + data).slice(-2000); },
     };
     let stderr = "";
-    const run: Run = {
+    const active: Run = run = {
       threadId: thread.id, turn, query: this.query({ prompt: input, options }), input, abort,
       unanswered: new Set([first.uuid!]), interrupted: false, streamItems: new Map(), blockItems: new Map(),
       children: new Map(), requests: new Set(), finished: false, waiting: false,
+      writeTurn: implementation, toolFolders: new Map(), agentNames: new Map(),
     };
-    this.runs.set(thread.id, run);
+    this.runs.set(thread.id, active);
     thread.turns = [...thread.turns.slice(-7), turn];
     const kept = new Set(thread.turns.map(({ id }) => id));
     for (const child of this.threads.values()) {
@@ -441,7 +527,7 @@ export class ClaudeAppServer implements ProviderServer {
     }
     this.save();
     this.emit("turn/started", { threadId: thread.id, turn: { id: turn.id, rootTurnId: turn.id, status: "inProgress" } });
-    void this.consume(run).catch((error) => this.finishTurn(run, "failed", claudeErrorText(undefined, stderr.trim() || String(error?.message ?? error))));
+    void this.consume(active).catch((error) => this.finishTurn(active, "failed", claudeErrorText(undefined, stderr.trim() || String(error?.message ?? error))));
     return { turn: { id: turn.id, rootTurnId: turn.id, status: "inProgress" } };
   }
 
@@ -470,12 +556,23 @@ export class ClaudeAppServer implements ProviderServer {
       const run = this.runs.get(threadId);
       if (!run || run.finished) return { behavior: "deny", message: "The turn has ended." };
       if (toolName.startsWith(`mcp__${toolServerName}__`) && options.mcpServer?.source === "sdk") return { behavior: "allow", updatedInput: input };
-      if (options.agentID) return { behavior: "deny", message: "Subagents cannot request access. Report what is needed so the parent task can ask the user." };
+      const readPath = Object.hasOwn(readTools, toolName) ? input[readTools[toolName]] : undefined;
+      if (typeof readPath === "string" && isAbsolute(readPath) && !readPath.includes("\0") &&
+          this.readableRoots.some((root) => insideRoot(root, resolve(readPath)))) {
+        return { behavior: "allow", updatedInput: input };
+      }
+      // A repository task may write its repositories, and the sandbox keeps a command to those folders and its allowed
+      // hosts, so a sandboxed command runs even when Claude Code cannot analyse it (variables, loops, inline scripts).
+      if (toolName === "Bash" && run.writeTurn && input.dangerouslyDisableSandbox !== true) return { behavior: "allow", updatedInput: input };
       const grants = sessionGrants(options.suggestions);
       const decisions = ["accept", ...(grants.length ? ["acceptForSession"] : []), "decline"];
       const itemId = randomUUID();
       const base = { threadId, turnId: run.turn.id, itemId, startedAtMs: Date.now() };
-      const reason = options.decisionReason ?? (options.blockedPath ? `Access outside the allowed directories: ${options.blockedPath}` : undefined);
+      // A background agent's request goes to the task's own approval card, naming the agent.
+      const requestedBy = options.agentID ? run.agentNames.get(options.agentID) ?? "" : undefined;
+      const { summary, reason, host } = explainApproval({ toolName, input, writeTurn: run.writeTurn,
+        decisionReason: options.decisionReason, blockedPath: options.blockedPath, title: options.title,
+        description: options.description, requestedBy });
       let method: string;
       let params: Event["params"];
       if (writeTools.has(toolName)) {
@@ -483,14 +580,17 @@ export class ClaudeAppServer implements ProviderServer {
         this.emit("item/started", { threadId, turnId: run.turn.id,
           item: { id: itemId, type: "fileChange", changes: path ? [{ path }] : [] } });
         method = "item/fileChange/requestApproval";
-        params = { ...base, reason, availableDecisions: decisions };
+        params = { ...base, summary, reason, ...(requestedBy !== undefined ? { requestedBy: requestedBy || "Background agent" } : {}), availableDecisions: decisions };
       } else {
-        const command = toolName === "Bash" && typeof input.command === "string" ? input.command
+        const command = host ? `Connect to ${host}` : toolName === "Bash" && typeof input.command === "string" ? input.command
+          : toolName === "WebFetch" && typeof input.url === "string" ? `Fetch ${input.url}`
+          : toolName === "WebSearch" && typeof input.query === "string" ? `Search the web for ${input.query}`
           : `${toolName} ${JSON.stringify(input)}`;
-        const description = typeof input.description === "string" ? input.description : undefined;
         method = "item/commandExecution/requestApproval";
-        params = { ...base, command, cwd: this.configs.get(threadId)?.cwd, reason: reason ?? description,
-          availableDecisions: decisions };
+        // The folder the command runs in, which the agent may have changed to one of its worktrees.
+        const cwd = run.toolFolders.get(options.toolUseID) ?? this.configs.get(threadId)?.cwd;
+        params = { ...base, command, cwd, summary, reason, ...(requestedBy !== undefined ? { requestedBy: requestedBy || "Background agent" } : {}),
+          ...(host ? { networkApprovalContext: { host } } : {}), availableDecisions: decisions };
       }
       let response: { decision?: unknown };
       try {
@@ -573,14 +673,17 @@ export class ClaudeAppServer implements ProviderServer {
     }
     if (message.type === "system" && message.subtype === "init") {
       if (Array.isArray(message.terminal_slash_commands)) this.terminalCommands = new Set(message.terminal_slash_commands);
-      if (!thread.started) {
+      // Once the session has loaded, new entries follow the rewind point, so later queries resume normally.
+      if (!thread.started || thread.resumeAt) {
         thread.started = true;
+        delete thread.resumeAt;
         this.save();
       }
       return;
     }
     if (message.type === "system" && message.subtype === "task_started" && message.tool_use_id &&
         (message.subagent_type || /agent/i.test(message.task_type ?? ""))) {
+      if (message.task_id && message.description) run.agentNames.set(message.task_id, message.description);
       if (run.children.has(message.tool_use_id)) return;
       const child: JournalThread = { id: randomUUID(), started: true, parentThreadId: run.threadId, parentTurnId: run.turn.id,
         nickname: message.description, role: message.subagent_type, turns: [] };
