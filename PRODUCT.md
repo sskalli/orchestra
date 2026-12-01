@@ -6,7 +6,7 @@ Orchestra is a local workspace for working with multiple Codex or Claude tasks. 
 
 The left dock shows task activity and opens the source conversation. The right dock shows the selected chat. Preserve drafts by task and keep the viewed area anchored as the docks resize or collapse.
 
-Top-level tasks have large nodes. Native children appear on successive rings as smaller nodes. Main chats are green and each subagent gets a random color when it appears. Parent-child links are thin solid white lines with a faint glow. A role the provider identifies is shown as a label, and node size stays tied to hierarchy. Hovering a node shows its whole project line. When a task needs attention that the user has not seen, the tab title counts it and the tab icon gets a yellow dot, which stays visible on a pinned tab. Archiving or deleting the open chat closes it. Hovering or selecting nodes reveals relevant links. Animate supported parent-child interactions on the map.
+Top-level tasks have large nodes. Native children appear on successive rings as smaller nodes. Main chats are green and each subagent gets a random color when it appears. Parent-child links are dotted white lines. A role the provider identifies is shown as a label, and node size stays tied to hierarchy. Hovering a node shows its whole project line. When a task needs attention that the user has not seen, the tab title counts it and the tab icon gets a yellow dot, which stays visible on a pinned tab. Archiving or deleting the open chat closes it. Hovering or selecting nodes reveals relevant links. Animate supported parent-child interactions on the map.
 
 ## Task sessions
 
