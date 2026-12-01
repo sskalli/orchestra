@@ -76,7 +76,7 @@ export type WorkspaceAgent = {
   directTask?: { projectIds: string[] };
   /** Folders outside the selected repositories that the user allowed this task to write for the rest of the task. */
   grantedPaths?: string[];
-  /** The node and chat color, as #rrggbb. Subagents get a random one when created; tasks without one use the default green. */
+  /** A subagent's node color, as #rrggbb, picked at random when it appears. Main chats are always green. */
   color?: string;
   /** The commit each selected checkout had when the task first ran, to show the task's edits there. */
   checkoutBases?: { projectId: string; base: string }[];
@@ -117,7 +117,6 @@ export type WorkspaceCommand =
   | { type: "send" | "steer"; agentId: string; text: string }
   | { type: "editMessage"; agentId: string; messageId: string; text: string }
   | { type: "deleteQueuedMessage"; agentId: string; messageId: string }
-  | { type: "setColor"; agentId: string; color: string | null }
   | { type: "resumeQueue" | "cancel" | "restore" | "delete"; agentId: string }
   | { type: "rename"; agentId: string; name: string }
   | { type: "archive"; agentId: string; stopRunning?: boolean };
@@ -601,10 +600,6 @@ export class WorkspaceRuntime {
     if (command.type === "createTask") return this.createDirectTask(command.name, command.projectIds, command);
     const session = this.sessions.get(command.agentId);
     if (!session) throw new Error("This conversation no longer exists.");
-    if (command.type === "setColor") {
-      this.setColor(session, command.color);
-      return;
-    }
     if (session.agent.nativeChild) throw new Error(`Use the owning task to interact with this ${this.engineName} subagent.`);
     if (command.type === "rename") {
       this.renameTask(session, command.name);
@@ -745,13 +740,6 @@ export class WorkspaceRuntime {
       throw new Error("Orchestra could not save the change. The message is still queued.");
     }
     this.update(session, false);
-  }
-
-  private setColor(session: AgentSession, color: string | null) {
-    if (color !== null && !agentColorPattern.test(color)) throw new Error("Choose a color like #6fff9d.");
-    if (color === null) delete session.agent.color;
-    else session.agent.color = color.toLowerCase();
-    this.publish();
   }
 
   /**

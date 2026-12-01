@@ -75,6 +75,7 @@ test("task roots keep their positions when other roots come and go", async () =>
 test("subagent colors ignore roles, and saved subagents without one keep a stable color", async () => {
   const { agentAppearance, agentPalette, randomAgentColor, taskColor } = await import("../src/workspace-agent-appearance.ts");
   assert.equal(agentAppearance({ id: "task", name: "Task" }, true).color, taskColor);
+  assert.equal(agentAppearance({ id: "task", name: "Task", color: "#123456" }, true).color, taskColor, "main chats are always green");
   assert.equal(agentAppearance({ id: "child", name: "Coder", duty: "coder", color: "#123456" }).color, "#123456");
   assert.equal(agentAppearance({ id: "child", name: "Coder", duty: "coder" }).roleLabel, "Coder");
   const fallback = agentAppearance({ id: "native:abc", name: "Old" }).color;
