@@ -36,6 +36,10 @@ test("approval cards say in plain words why the user is asked", () => {
   assert.equal(network.summary, "Permission requested to connect to api.github.com.");
   assert.equal(network.host, "api.github.com");
   assert.match(network.reason, /^Asked by a background agent\. /);
+  assert.doesNotMatch(network.reason, /command running now/);
+  const attributed = explainApproval({ toolName: "SandboxNetworkAccess", input: { host: "registry.npmjs.org" }, writeTurn: true,
+    runningCommand: "npm  install\nleft-pad" });
+  assert.match(attributed.reason, /The command running now is “npm install left-pad”\./);
 
   const fetch = explainApproval({ toolName: "WebFetch", input: { url: "https://example.com" }, writeTurn: true,
     title: "Claude wants to fetch example.com", description: "Reads one web page." });

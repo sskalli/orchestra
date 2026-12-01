@@ -236,15 +236,6 @@ button:focus-visible { outline: 2px solid #b8bcb8; outline-offset: 3px; }
   .sw-dock, .sw-dock-inner { transition: none !important; }
 }
 
-[data-agent-color="task"] { --agent-color: #6fff9d; }
-[data-agent-color="lead"] { --agent-color: #f5d347; }
-[data-agent-color="coder"] { --agent-color: #ff6269; }
-[data-agent-color="researcher"] { --agent-color: #ad7bff; }
-[data-agent-color="reviewer"] { --agent-color: #ffb86a; }
-[data-agent-color="tester"] { --agent-color: #ff69d1; }
-[data-agent-color="designer"] { --agent-color: #42e8ff; }
-[data-agent-color="pm"] { --agent-color: #5799ff; }
-[data-agent-color="other"] { --agent-color: #a4b7d0; }
 
 .sw-archive-list { position: absolute; z-index: 5; right: var(--map-right-inset); top: calc(var(--window-inset) + var(--map-action-size) + 6px); width: min(290px, calc(100% - 24px)); max-height: 65%; overflow: auto; padding: var(--sw-popover-padding); font-size: var(--sw-popover-font); line-height: 1.5; border-radius: var(--sw-popover-radius); background: var(--sw-popover-bg); border: 1px solid var(--sw-line); }
 .sw-archive-list header { display: flex; align-items: center; justify-content: space-between; }

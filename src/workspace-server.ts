@@ -93,6 +93,12 @@ async function readCommand(request: IncomingMessage) {
       typeof command.text === "string" && command.text.trim()) {
     return { type: "editMessage" as const, agentId: command.agentId, messageId: command.messageId, text: command.text };
   }
+  if (command.type === "deleteQueuedMessage" && typeof command.messageId === "string" && command.messageId) {
+    return { type: "deleteQueuedMessage" as const, agentId: command.agentId, messageId: command.messageId };
+  }
+  if (command.type === "setColor" && (command.color === null || typeof command.color === "string")) {
+    return { type: "setColor" as const, agentId: command.agentId, color: command.color as string | null };
+  }
   if (command.type === "answerProductQuestion" && typeof command.questionId === "string" && command.questionId &&
       typeof command.text === "string" && command.text.trim()) {
     return { type: "answerProductQuestion" as const, agentId: command.agentId, questionId: command.questionId, text: command.text };

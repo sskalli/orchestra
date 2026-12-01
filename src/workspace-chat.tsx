@@ -1,9 +1,9 @@
 import { OrbitSpinner } from "./workspace-orbit-spinner.tsx";
 import { needsUserInput } from "./workspace-status.ts";
-import { agentAppearance } from "./workspace-agent-appearance.ts";
+import { agentAppearance, agentPalette, taskColor } from "./workspace-agent-appearance.ts";
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent, PointerEvent, ReactNode } from "react";
-import { LuArrowUp, LuEllipsis, LuPencil, LuSquare } from "react-icons/lu";
+import { LuArrowUp, LuEllipsis, LuPencil, LuSquare, LuTrash2 } from "react-icons/lu";
 import { CopyButton } from "./copy-button.tsx";
 import { ChatMarkdown, InlineCodeCopy } from "./workspace-markdown.tsx";
 import { useComposerAssist } from "./workspace-composer.tsx";
@@ -37,6 +37,10 @@ type ChatProps = {
   onSteer?: (text: string) => Promise<void> | void;
   /** Rewinds the conversation to before a sent message and sends the edited text in its place. */
   onEditMessage?: (messageId: string, text: string) => Promise<void>;
+  /** Removes a message that is still waiting in the queue. */
+  onDeleteQueuedMessage?: (messageId: string) => Promise<void>;
+  /** Sets the node and chat color; null goes back to the default. */
+  onColorChange?: (color: string | null) => Promise<void>;
   onCancel?: () => Promise<void>;
   onResolveCommandApproval?: ResolveCommandApproval;
   /** Clears a pending product question by hand. */
@@ -114,9 +118,11 @@ function PathList({ paths }: { paths: string[] }) {
   return <>{paths.map((path) => <code key={path} className="chat-command-approval-path">{path}</code>)}</>;
 }
 
-function CommandApprovalCard({ approval, requestId, blocked, onResolve }: {
+function CommandApprovalCard({ approval, requestId, blocked, onResolve, context }: {
   approval: PermissionApproval;
   requestId: string;
+  /** What the agent said about this request, when the request itself did not record it. */
+  context?: string;
   blocked: boolean;
   onResolve?: ResolveCommandApproval;
 }) {
@@ -142,6 +148,8 @@ function CommandApprovalCard({ approval, requestId, blocked, onResolve }: {
     <div className="chat-command-approval">
       {approval.status === "pending" && <p className="chat-command-approval-warning">{approvalWarning(approval)}</p>}
       <dl>
+        {approval.status === "pending" && (approval.context ?? context) &&
+          <div><dt>What the agent was doing</dt><dd className="chat-command-approval-context">{approval.context ?? context}</dd></div>}
         {approval.reason && <div><dt>Why you’re asked</dt><dd>{approval.reason}</dd></div>}
         {approval.requestedBy && <div><dt>Asked by</dt><dd>{approval.requestedBy}</dd></div>}
         {approval.command && !(approval.network && approval.summary) && <div><dt>Command</dt><dd><code>{approval.command}</code></dd></div>}
@@ -168,12 +176,55 @@ function CommandApprovalCard({ approval, requestId, blocked, onResolve }: {
   );
 }
 
+/** Swatches and a custom color for the agent's node. Main chats can go back to the default green. */
+function ColorChoice({ color, defaultColor, onChange }: { color: string; defaultColor?: string; onChange: (color: string | null) => void }) {
+  const swatches = defaultColor ? [defaultColor, ...agentPalette] : agentPalette;
+  const custom = useRef<HTMLInputElement>(null);
+  const change = useRef(onChange);
+  change.current = onChange;
+  // The native change event fires once the picker closes, not for every step while dragging.
+  useEffect(() => {
+    const input = custom.current;
+    const commit = () => { if (input) change.current(input.value); };
+    input?.addEventListener("change", commit);
+    return () => input?.removeEventListener("change", commit);
+  }, []);
+  useEffect(() => { if (custom.current) custom.current.value = color; }, [color]);
+  return (
+    <div className="chat-color-choice" role="group" aria-label="Color">
+      <span>Color</span>
+      <div>
+        {swatches.map((swatch) => (
+          <button key={swatch} type="button" className="chat-color-swatch" style={{ background: swatch }}
+            aria-label={swatch === defaultColor ? "Default green" : `Color ${swatch}`} aria-pressed={swatch === color}
+            onClick={() => onChange(swatch === defaultColor ? null : swatch)} />
+        ))}
+        <label className="chat-color-custom" title="Custom color">
+          <input ref={custom} type="color" aria-label="Custom color" defaultValue={color} />
+        </label>
+      </div>
+    </div>
+  );
+}
+
+/** Some providers send the agent's explanation just after its request; a pending card shows it once it arrives. */
+function laterReply(messages: WorkspaceMessage[], request: WorkspaceMessage) {
+  for (const entry of messages.slice(messages.indexOf(request) + 1)) {
+    if (entry.role === "user") return undefined;
+    if (entry.role === "assistant" && entry.text.trim()) {
+      const text = entry.text.trim();
+      return text.length > 600 ? `${text.slice(0, 599).trimEnd()}…` : text;
+    }
+  }
+  return undefined;
+}
+
 // Snapshots replace every message object, so unchanged text skips Markdown parsing, which is slow for long pastes.
 const MessageMarkdown = memo(ChatMarkdown);
 
-function MessageActions({ message, onRetry, retrying, retryDisabled, onEdit, editDisabledReason }: {
+function MessageActions({ message, onRetry, retrying, retryDisabled, onEdit, editDisabledReason, onDelete }: {
   message: WorkspaceMessage; onRetry?: () => void; retrying?: boolean; retryDisabled?: boolean;
-  onEdit?: () => void; editDisabledReason?: string;
+  onEdit?: () => void; editDisabledReason?: string; onDelete?: () => void;
 }) {
   const time = message.createdAt === undefined ? undefined : new Date(message.createdAt);
   const editLabel = editDisabledReason ?? "Edit message";
@@ -186,6 +237,10 @@ function MessageActions({ message, onRetry, retrying, retryDisabled, onEdit, edi
       {onEdit && <button type="button" className="chat-icon-button" aria-label={editLabel} title={editLabel}
         aria-disabled={Boolean(editDisabledReason)} onClick={() => { if (!editDisabledReason) onEdit(); }}>
         <LuPencil aria-hidden="true" />
+      </button>}
+      {onDelete && <button type="button" className="chat-icon-button" aria-label="Delete queued message" title="Delete queued message"
+        onClick={onDelete}>
+        <LuTrash2 aria-hidden="true" />
       </button>}
       <CopyButton text={message.commandApproval?.command ?? message.text} label="Copy message" />
     </footer>
@@ -242,7 +297,7 @@ function MessageEditor({ value, saving, error, onChange, onSave, onCancel, onErr
 }
 
 function Conversation({
-  agent, projectLabel, repositoryScope, modelLabel, usageLabel, draft: initialDraft, composerHeight, onComposerHeightChange, onDraftInput, onDraftChange, onDraftRestore, onSend, onSteer, onEditMessage, onCancel, onResumeQueue, onClose,
+  agent, projectLabel, repositoryScope, modelLabel, usageLabel, draft: initialDraft, composerHeight, onComposerHeightChange, onDraftInput, onDraftChange, onDraftRestore, onSend, onSteer, onEditMessage, onDeleteQueuedMessage, onColorChange, onCancel, onResumeQueue, onClose,
   disabled, disabledReason, providerNotice, focusMessageId, focusRequest, onOpenAgent, onLifecycle, onRename, onResolveCommandApproval, onResolveProductQuestion, modelPicker, headerActions,
 }: ChatProps) {
   const transcript = useRef<HTMLDivElement>(null);
@@ -342,7 +397,7 @@ function Conversation({
   const [cancelling, setCancelling] = useState(false);
   const [resumingQueue, setResumingQueue] = useState(false);
   const [error, setError] = useState("");
-  const { displayName } = agentAppearance(agent);
+  const { displayName, color: agentColor } = agentAppearance(agent, !agent.parentId);
   const title = useRef<HTMLHeadingElement>(null);
   const renameInput = useRef<HTMLInputElement>(null);
   const renameErrorId = useId();
@@ -642,6 +697,17 @@ function Conversation({
     }
   }, [editing, onEditMessage]);
 
+  const deleteQueued = useCallback(async (messageId: string) => {
+    if (!onDeleteQueuedMessage) return;
+    setError("");
+    try {
+      await onDeleteQueuedMessage(messageId);
+      if (mounted.current) setEditing((current) => current?.id === messageId ? undefined : current);
+    } catch (failure) {
+      if (mounted.current) setError(failure instanceof Error ? failure.message : "The queued message could not be deleted.");
+    }
+  }, [onDeleteQueuedMessage]);
+
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!showWorkingIndicator) void send(onSend);
@@ -725,6 +791,7 @@ function Conversation({
                     onError={(detail) => setEditing((current) => current && { ...current, error: detail || undefined })} />
                 ) : commandApproval ? (
                   <CommandApprovalCard approval={commandApproval} requestId={message.id} blocked={blocked}
+                    context={commandApproval.status === "pending" && !commandApproval.context ? laterReply(agent.messages, message) : undefined}
                     onResolve={onResolveCommandApproval} />
                 ) : <div className="chat-markdown">
                   <MessageMarkdown text={message.text} agentId={agent.id} idPrefix={message.id}
@@ -741,13 +808,15 @@ function Conversation({
               </div>
               <MessageActions message={message} retrying={retrying} retryDisabled={retryDisabled}
                 onRetry={message.id === retryId ? () => void retry(message.id, message.text) : undefined}
-                editDisabledReason={editDisabledReason}
-                onEdit={onEditMessage && !blocked && !editing && message.role === "user" && message.turnId
-                  ? () => setEditing({ id: message.id, text: message.text }) : undefined} />
+                editDisabledReason={message.state === "queued" ? undefined : editDisabledReason}
+                onEdit={onEditMessage && !blocked && !editing && message.role === "user" && (message.turnId || message.state === "queued")
+                  ? () => setEditing({ id: message.id, text: message.text }) : undefined}
+                onDelete={onDeleteQueuedMessage && !blocked && message.role === "user" && message.state === "queued"
+                  ? () => void deleteQueued(message.id) : undefined} />
             </article>
           );
         }), [retry, retryDisabled, retryId, retrying, agent.id, agent.messages, archived, blocked, hiddenMessages, onResolveCommandApproval, onResolveProductQuestion, resolveQuestion, resolvingQuestion,
-          editing, editDisabledReason, onEditMessage, saveEdit]);
+          editing, editDisabledReason, onEditMessage, saveEdit, deleteQueued, onDeleteQueuedMessage]);
 
   const headerStatus = archived ? "Archived" : agent.lifecycleBusy ? "Updating…" : statusLabels[agent.status];
   const headerTone = archived || agent.lifecycleBusy ? "idle" : agent.status;
@@ -813,6 +882,9 @@ function Conversation({
                 .map((message) => message.id)));
               pinToBottom.current = true;
             }}>Clear chat</button>
+            {onColorChange && <ColorChoice color={agentColor} defaultColor={agent.nativeChild ? undefined : taskColor}
+              onChange={(color) => void onColorChange(color).catch((failure) =>
+                setError(failure instanceof Error ? failure.message : "The color could not be changed."))} />}
             {onLifecycle && <>
               <button type="button" disabled={agent.lifecycleBusy} onClick={() => {
                 setActionsOpen(false);

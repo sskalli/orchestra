@@ -144,9 +144,13 @@ test("native Codex permission requests become one-time decisions in the task cha
   assert.match(gitNotes()[0].text, /^Committed 1 commit on `[^`]+` in api: `[0-9a-f]{7}` Agent commit$/);
   assert.equal(requests.findLast(({ method }) => method === "turn/start")?.params.approvalPolicy, "on-request");
   assert.equal(requests.findLast(({ method }) => method === "turn/start")?.params.sandboxPolicy.type, "workspaceWrite");
+  internal.onEvent({ method: "item/agentMessage/delta", params: { threadId: task.threadId, turnId: task.run.turn.id,
+    itemId: "intent-1", delta: "I'll create the notes file in the other folder." } });
   await requestCommand("planning-escalation", other.path, { command: "touch notes.md" });
   const planning = getApprovals().at(-1)!;
   assert.equal(planning.commandApproval?.status, "pending");
+  assert.equal(planning.commandApproval?.context, "I'll create the notes file in the other folder.",
+    "the card shows what the agent said before asking");
   assert.equal(planning.commandApproval?.cwd, other.path);
   assert.deepEqual(planning.commandApproval?.choices, ["approve", "decline"]);
   assert.equal(planning.commandApproval?.declineStopsTurn, true);

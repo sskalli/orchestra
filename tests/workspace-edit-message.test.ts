@@ -138,3 +138,36 @@ test("a message cannot be edited while a turn runs, nor one that did not start a
   await settled();
   assert.deepEqual(fake.reverts, []);
 });
+
+test("a queued message can be edited or deleted until it is sent", async (t) => {
+  const { fake, runtime, agentId, task, settled } = await setup(t);
+  fake.hold = true;
+  await runtime.command({ type: "send", agentId, text: "Running" });
+  await waitFor(() => Boolean(task().canCancel && fake.held));
+  await runtime.command({ type: "send", agentId, text: "Keep" });
+  await runtime.command({ type: "send", agentId, text: "Drop" });
+  const queued = () => task().messages.filter(({ state }) => state === "queued");
+  assert.deepEqual(queued().map(({ text }) => text), ["Keep", "Drop"]);
+
+  await runtime.command({ type: "editMessage", agentId, messageId: queued()[0].id, text: "Keep, edited" });
+  await runtime.command({ type: "deleteQueuedMessage", agentId, messageId: queued()[1].id });
+  assert.deepEqual(queued().map(({ text }) => text), ["Keep, edited"]);
+  assert.equal(task().queueDepth, 1);
+
+  fake.hold = false;
+  fake.held?.();
+  await settled();
+  assert.deepEqual(fake.inputs, ["Running", "Keep, edited"]);
+  const sent = task().messages.find(({ text }) => text === "Keep, edited")!;
+  await assert.rejects(runtime.command({ type: "deleteQueuedMessage", agentId, messageId: sent.id }), /already sent/);
+});
+
+test("subagents get a stored color and tasks can pick or reset theirs", async (t) => {
+  const { runtime, agentId, task } = await setup(t);
+  assert.equal(task().color, undefined, "main chats use the default green");
+  await runtime.command({ type: "setColor", agentId, color: "#AD7BFF" });
+  assert.equal(task().color, "#ad7bff");
+  await assert.rejects(runtime.command({ type: "setColor", agentId, color: "red; background: url(x)" }), /Choose a color/);
+  await runtime.command({ type: "setColor", agentId, color: null });
+  assert.equal(task().color, undefined);
+});
