@@ -11,7 +11,7 @@ import { messageCharacterLimit } from "./workspace-chat-recovery.ts";
 import { modelChoice } from "./workspace-models.ts";
 import { parseWorkspaceArgs } from "./workspace-options.ts";
 import { loadLocalImage } from "./workspace-images.ts";
-import { AttachmentTooLarge, readAttachmentBody, saveAttachment } from "./workspace-attachments.ts";
+import { AttachmentTooLarge, deleteAttachment, readAttachmentBody, saveAttachment } from "./workspace-attachments.ts";
 import { defaultProject, resolveProjects, workspaceIdentity } from "./workspace-projects.ts";
 
 const { live, projectPath, projects: specifiedProjects, provider: modelProvider, engine } = parseWorkspaceArgs(process.argv.slice(2));
@@ -92,6 +92,9 @@ async function readCommand(request: IncomingMessage) {
   if (command.type === "editMessage" && typeof command.messageId === "string" && command.messageId &&
       typeof command.text === "string" && command.text.trim()) {
     return { type: "editMessage" as const, agentId: command.agentId, messageId: command.messageId, text: command.text };
+  }
+  if (command.type === "deleteQueuedMessage" && typeof command.messageId === "string" && command.messageId) {
+    return { type: "deleteQueuedMessage" as const, agentId: command.agentId, messageId: command.messageId };
   }
   if (command.type === "answerProductQuestion" && typeof command.questionId === "string" && command.questionId &&
       typeof command.text === "string" && command.text.trim()) {
@@ -235,6 +238,17 @@ const server = createServer(async (request, response) => {
       response.writeHead(tooLarge ? 413 : 500, { "Content-Type": "application/json", ...(tooLarge ? { Connection: "close" } : {}) })
         .end(JSON.stringify({ error: tooLarge ? error.message : "Orchestra could not store the file." }));
     }
+    return;
+  }
+  if (request.method === "DELETE" && path === "/api/attachments") {
+    // Removing a file from a message that has not been sent deletes its stored copy.
+    if (request.headers.origin !== origin) {
+      response.writeHead(403).end();
+      return;
+    }
+    const stored = new URL(request.url ?? "", origin).searchParams.get("path") ?? "";
+    const deleted = await deleteAttachment(attachmentsRoot, stored).catch(() => false);
+    response.writeHead(deleted ? 204 : 404).end();
     return;
   }
   if (request.method === "GET" && (path === "/" || /^\/assets\/[\w.-]+\.(js|css|svg)$/.test(path ?? ""))) {

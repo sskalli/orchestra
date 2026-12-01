@@ -6,6 +6,7 @@ import { homedir, tmpdir } from "node:os";
 import { AppServer, codexCommand, safeError, type ProviderServer } from "./app-server.ts";
 import { ClaudeAppServer, claudeProviderId } from "./claude-app-server.ts";
 import { toolCacheFolders } from "./workspace-permissions.ts";
+import { agentColorPattern, randomAgentColor } from "./workspace-agent-appearance.ts";
 import type { Event, Id, Thread, Turn } from "./app-server.ts";
 import { deleteRef, describeGitActivity, forkPoint, gitCommonDirectory, listWorktrees, readRefState, snapshotCheckout } from "./workspace-git-activity.ts";
 import type { RefState } from "./workspace-git-activity.ts";
@@ -47,6 +48,8 @@ export type PermissionApproval = {
   summary?: string;
   /** The background agent that asked on the task's behalf. */
   requestedBy?: string;
+  /** What the agent last said before asking, so the user sees why it wants this. */
+  context?: string;
   command?: string;
   cwd?: string;
   reason?: string;
@@ -73,6 +76,8 @@ export type WorkspaceAgent = {
   directTask?: { projectIds: string[] };
   /** Folders outside the selected repositories that the user allowed this task to write for the rest of the task. */
   grantedPaths?: string[];
+  /** A subagent's node color, as #rrggbb, picked at random when it appears. Main chats are always green. */
+  color?: string;
   /** The commit each selected checkout had when the task first ran, to show the task's edits there. */
   checkoutBases?: { projectId: string; base: string }[];
   /** Linked worktrees that appeared while the task or its subagents ran, with the commit each one forked from. */
@@ -111,6 +116,7 @@ export type WorkspaceCommand =
   | { type: "resolveCommandApproval"; agentId: string; requestId: string; decision: ApprovalChoice }
   | { type: "send" | "steer"; agentId: string; text: string }
   | { type: "editMessage"; agentId: string; messageId: string; text: string }
+  | { type: "deleteQueuedMessage"; agentId: string; messageId: string }
   | { type: "resumeQueue" | "cancel" | "restore" | "delete"; agentId: string }
   | { type: "rename"; agentId: string; name: string }
   | { type: "archive"; agentId: string; stopRunning?: boolean };
@@ -176,6 +182,16 @@ const demoModelCatalog: ModelCatalog = { models: [
   { id: "gpt-5.5-mini", label: "GPT-5.5 mini", efforts: ["low", "medium", "high"], defaultEffort: "medium" },
 ] };
 const input = (text: string) => [{ type: "text", text, text_elements: [] }];
+/** The agent's latest words in this turn, or a subagent's latest words, shortened for an approval card. */
+function approvalContext(asker: AgentSession, turnMessage?: WorkspaceMessage) {
+  const messages = asker.agent.messages;
+  const from = turnMessage ? messages.indexOf(turnMessage) + 1 : 0;
+  if (turnMessage && !from) return undefined;
+  const said = messages.slice(from).findLast((entry) => entry.role === "assistant" && entry.text.trim())?.text.trim();
+  if (!said) return undefined;
+  return said.length > 600 ? `${said.slice(0, 599).trimEnd()}…` : said;
+}
+
 const hasSubmittedMessage = (agent: WorkspaceAgent) =>
   agent.messages.some((entry) => entry.role === "user" && entry.state !== "queued");
 const resolveQuestionTool = {
@@ -610,6 +626,15 @@ export class WorkspaceRuntime {
       await this.interrupt(session);
       return;
     }
+    // Queued messages have not reached the provider, so changing them never needs it.
+    if (command.type === "deleteQueuedMessage") {
+      this.deleteQueuedMessage(session, command.messageId);
+      return;
+    }
+    if (command.type === "editMessage" && session.queue.some(({ id }) => id === command.messageId)) {
+      this.editQueuedMessage(session, command.messageId, command.text);
+      return;
+    }
     if (session.rewinding) throw new Error("Wait for the edited message to be sent.");
     if (!this.available || session.agent.unavailableReason) {
       throw new Error(session.agent.unavailableReason ?? this.state.provider.message ?? "The provider is unavailable.");
@@ -671,6 +696,50 @@ export class WorkspaceRuntime {
       session.queue.push(answer);
     }
     if (!this.drain(session)) this.update(session);
+  }
+
+  private queuedMessage(session: AgentSession, messageId: string) {
+    const entry = session.queue.find(({ id }) => id === messageId);
+    if (!entry || entry.state !== "queued") throw new Error("This message was already sent, so it can no longer be changed here.");
+    return entry;
+  }
+
+  private editQueuedMessage(session: AgentSession, messageId: string, value: string) {
+    const entry = this.queuedMessage(session, messageId);
+    const text = value.trim();
+    if (!text) throw new Error("Enter a message.");
+    const tooLong = messageLengthProblem(text, 0);
+    if (tooLong) throw new Error(tooLong);
+    const previous = entry.text;
+    entry.text = text;
+    if (!this.persist()) {
+      entry.text = previous;
+      this.publish(false);
+      throw new Error("Orchestra could not save the edited message.");
+    }
+    this.publish(false);
+  }
+
+  private deleteQueuedMessage(session: AgentSession, messageId: string) {
+    const entry = this.queuedMessage(session, messageId);
+    const queueIndex = session.queue.indexOf(entry);
+    const messageIndex = session.agent.messages.indexOf(entry);
+    // Deleting a queued answer reopens its product question.
+    const question = entry.answersProductQuestionId
+      ? session.agent.messages.find(({ id }) => id === entry.answersProductQuestionId) : undefined;
+    const answered = question?.productQuestion;
+    session.queue.splice(queueIndex, 1);
+    if (messageIndex >= 0) session.agent.messages.splice(messageIndex, 1);
+    if (question && answered?.status === "answered" && answered.answerMessageId === entry.id) question.productQuestion = { status: "pending" };
+    if (!session.queue.length) session.agent.queuePaused = false;
+    if (!this.persist()) {
+      session.queue.splice(queueIndex, 0, entry);
+      if (messageIndex >= 0) session.agent.messages.splice(messageIndex, 0, entry);
+      if (question) question.productQuestion = answered;
+      this.update(session, false);
+      throw new Error("Orchestra could not save the change. The message is still queued.");
+    }
+    this.update(session, false);
   }
 
   /**
@@ -1129,6 +1198,7 @@ export class WorkspaceRuntime {
       session.toolVersion = toolVersion;
       session.recovery = run;
       session.queue = agent.messages.filter((entry) => entry.state === "queued");
+      if (session.agent.color !== undefined && !agentColorPattern.test(String(session.agent.color))) delete session.agent.color;
       for (const entry of agent.messages) {
         if (entry.commandApproval?.status === "pending") entry.commandApproval.status = "expired";
         if (entry.state === "streaming" || entry.id === run?.messageId) entry.state = "failed";
@@ -1626,7 +1696,7 @@ export class WorkspaceRuntime {
       const id = `native:${threadId}`;
       if (this.sessions.has(id)) return;
       child = this.createAgent(id, name || `${this.engineName} subagent`, "worker", parent.agent.id);
-      Object.assign(child.agent, { nativeChild: true, projectId: parent.agent.projectId, status: "working" });
+      Object.assign(child.agent, { nativeChild: true, projectId: parent.agent.projectId, status: "working", color: randomAgentColor() });
       child.threadId = threadId;
       this.threadSessions.set(threadId, child);
       this.trackUsage((usage) => usage.registerThread(threadId, true, id));
@@ -1940,10 +2010,11 @@ export class WorkspaceRuntime {
       return;
     }
     const choices = (["approve", "approveForSession", "decline"] as const).filter((choice) => offer.responses[choice]);
+    const context = approvalContext(child ?? session, child ? undefined : run.message);
     const grantPaths = choices.includes("approveForSession") ? this.grantFolders(session, offer.view) : [];
     const request: WorkspaceMessage = {
       ...message("system", offer.view.summary ?? approvalSummary(offer.view.kind!), "action"),
-      commandApproval: { status: "pending", ...offer.view, ...(grantPaths.length ? { grantPaths } : {}), choices },
+      commandApproval: { status: "pending", ...offer.view, ...(context ? { context } : {}), ...(grantPaths.length ? { grantPaths } : {}), choices },
     };
     (run.commandApprovals ??= new Map()).set(id, { message: request, responses: offer.responses });
     session.agent.messages.push(request);

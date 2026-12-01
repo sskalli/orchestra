@@ -3,11 +3,12 @@ import { needsUserInput } from "./workspace-status.ts";
 import { agentAppearance } from "./workspace-agent-appearance.ts";
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent, PointerEvent, ReactNode } from "react";
-import { LuArrowUp, LuEllipsis, LuPencil, LuSquare } from "react-icons/lu";
+import { LuArrowUp, LuEllipsis, LuPencil, LuSquare, LuTrash2 } from "react-icons/lu";
 import { CopyButton } from "./copy-button.tsx";
 import { ChatMarkdown, InlineCodeCopy } from "./workspace-markdown.tsx";
 import { useComposerAssist } from "./workspace-composer.tsx";
-import { useFileDrop } from "./workspace-file-drop.tsx";
+import { AttachmentPills, useFileDrop, withAttachments } from "./workspace-file-drop.tsx";
+import type { AttachedFile } from "./workspace-file-drop.tsx";
 import type { ApprovalChoice, PermissionApproval, SystemMessageKind, WorkspaceAgent, WorkspaceMessage } from "./workspace-runtime.ts";
 import { messageLengthProblem, OrderedSends, restoredDraft, retryableMessageId } from "./workspace-chat-recovery.ts";
 
@@ -36,6 +37,8 @@ type ChatProps = {
   onSteer?: (text: string) => Promise<void> | void;
   /** Rewinds the conversation to before a sent message and sends the edited text in its place. */
   onEditMessage?: (messageId: string, text: string) => Promise<void>;
+  /** Removes a message that is still waiting in the queue. */
+  onDeleteQueuedMessage?: (messageId: string) => Promise<void>;
   onCancel?: () => Promise<void>;
   onResolveCommandApproval?: ResolveCommandApproval;
   /** Clears a pending product question by hand. */
@@ -113,9 +116,11 @@ function PathList({ paths }: { paths: string[] }) {
   return <>{paths.map((path) => <code key={path} className="chat-command-approval-path">{path}</code>)}</>;
 }
 
-function CommandApprovalCard({ approval, requestId, blocked, onResolve }: {
+function CommandApprovalCard({ approval, requestId, blocked, onResolve, context }: {
   approval: PermissionApproval;
   requestId: string;
+  /** What the agent said about this request, when the request itself did not record it. */
+  context?: string;
   blocked: boolean;
   onResolve?: ResolveCommandApproval;
 }) {
@@ -141,6 +146,8 @@ function CommandApprovalCard({ approval, requestId, blocked, onResolve }: {
     <div className="chat-command-approval">
       {approval.status === "pending" && <p className="chat-command-approval-warning">{approvalWarning(approval)}</p>}
       <dl>
+        {approval.status === "pending" && (approval.context ?? context) &&
+          <div><dt>What the agent was doing</dt><dd className="chat-command-approval-context">{approval.context ?? context}</dd></div>}
         {approval.reason && <div><dt>Why you’re asked</dt><dd>{approval.reason}</dd></div>}
         {approval.requestedBy && <div><dt>Asked by</dt><dd>{approval.requestedBy}</dd></div>}
         {approval.command && !(approval.network && approval.summary) && <div><dt>Command</dt><dd><code>{approval.command}</code></dd></div>}
@@ -167,12 +174,24 @@ function CommandApprovalCard({ approval, requestId, blocked, onResolve }: {
   );
 }
 
+/** Some providers send the agent's explanation just after its request; a pending card shows it once it arrives. */
+function laterReply(messages: WorkspaceMessage[], request: WorkspaceMessage) {
+  for (const entry of messages.slice(messages.indexOf(request) + 1)) {
+    if (entry.role === "user") return undefined;
+    if (entry.role === "assistant" && entry.text.trim()) {
+      const text = entry.text.trim();
+      return text.length > 600 ? `${text.slice(0, 599).trimEnd()}…` : text;
+    }
+  }
+  return undefined;
+}
+
 // Snapshots replace every message object, so unchanged text skips Markdown parsing, which is slow for long pastes.
 const MessageMarkdown = memo(ChatMarkdown);
 
-function MessageActions({ message, onRetry, retrying, retryDisabled, onEdit, editDisabledReason }: {
+function MessageActions({ message, onRetry, retrying, retryDisabled, onEdit, editDisabledReason, onDelete }: {
   message: WorkspaceMessage; onRetry?: () => void; retrying?: boolean; retryDisabled?: boolean;
-  onEdit?: () => void; editDisabledReason?: string;
+  onEdit?: () => void; editDisabledReason?: string; onDelete?: () => void;
 }) {
   const time = message.createdAt === undefined ? undefined : new Date(message.createdAt);
   const editLabel = editDisabledReason ?? "Edit message";
@@ -186,25 +205,35 @@ function MessageActions({ message, onRetry, retrying, retryDisabled, onEdit, edi
         aria-disabled={Boolean(editDisabledReason)} onClick={() => { if (!editDisabledReason) onEdit(); }}>
         <LuPencil aria-hidden="true" />
       </button>}
+      {onDelete && <button type="button" className="chat-icon-button" aria-label="Delete queued message" title="Delete queued message"
+        onClick={onDelete}>
+        <LuTrash2 aria-hidden="true" />
+      </button>}
       <CopyButton text={message.commandApproval?.command ?? message.text} label="Copy message" />
     </footer>
   );
 }
 
-/** Edits a sent message in place. Enter sends, Shift+Enter adds a line, and Escape cancels. */
-function MessageEditor({ value, saving, error, onChange, onSave, onCancel }: {
+/** Edits a sent message in place. Enter sends, Shift+Enter adds a line, and Escape cancels. Files can be dropped on it. */
+function MessageEditor({ value, saving, error, onChange, onSave, onCancel, onError }: {
   value: string; saving?: boolean; error?: string;
-  onChange: (text: string) => void; onSave: () => void; onCancel: () => void;
+  onChange: (text: string) => void; onSave: (files: AttachedFile[]) => void; onCancel: () => void; onError: (message: string) => void;
 }) {
   const input = useRef<HTMLTextAreaElement>(null);
+  const drop = useFileDrop({ disabled: saving, onError });
   useLayoutEffect(() => {
     const element = input.current;
     if (!element) return;
     element.focus({ preventScroll: true });
     element.setSelectionRange(element.value.length, element.value.length);
   }, []);
+  const save = () => onSave(drop.files);
+  const cancel = () => {
+    drop.discard();
+    onCancel();
+  };
   return (
-    <div className="chat-message-editor">
+    <div className="chat-message-editor" {...drop.dropProps}>
       <textarea ref={input} aria-label="Edit message" value={value} readOnly={saving}
         rows={Math.min(12, Math.max(2, value.split("\n").length))}
         onChange={(event) => onChange(event.target.value)}
@@ -213,28 +242,29 @@ function MessageEditor({ value, saving, error, onChange, onSave, onCancel }: {
           if (event.key === "Escape") {
             event.preventDefault();
             event.stopPropagation();
-            if (!saving) onCancel();
+            if (!saving) cancel();
           } else if (event.key === "Enter" && !event.shiftKey) {
             event.preventDefault();
-            onSave();
+            save();
           }
         }} />
-      <p className="chat-message-editor-note">
-        Sending rewinds the conversation to this message: it and everything after it are removed, and the agent answers the edited message. Files on disk are not reverted.
-      </p>
+      <p className="chat-message-editor-note">Sending rewinds the chat to this message. File changes stay.</p>
       {error && <p className="chat-error" role="alert">{error}</p>}
-      <div className="chat-message-editor-actions">
-        <button type="button" className="chat-steer" disabled={saving} onClick={onCancel}>Cancel</button>
-        <button type="button" className="chat-steer" disabled={saving || !value.trim()} onClick={onSave}>
-          {saving ? "Sending…" : "Send edit"}
-        </button>
+      <div className="chat-message-editor-footer">
+        <AttachmentPills files={drop.files} uploading={drop.uploading} onRemove={drop.remove} disabled={saving} />
+        <div className="chat-message-editor-actions">
+          <button type="button" className="chat-steer" disabled={saving} onClick={cancel}>Cancel</button>
+          <button type="button" className="chat-steer" disabled={saving || (!value.trim() && !drop.files.length)} onClick={save}>
+            {saving ? "Sending…" : "Send edit"}
+          </button>
+        </div>
       </div>
     </div>
   );
 }
 
 function Conversation({
-  agent, projectLabel, repositoryScope, modelLabel, usageLabel, draft: initialDraft, composerHeight, onComposerHeightChange, onDraftInput, onDraftChange, onDraftRestore, onSend, onSteer, onEditMessage, onCancel, onResumeQueue, onClose,
+  agent, projectLabel, repositoryScope, modelLabel, usageLabel, draft: initialDraft, composerHeight, onComposerHeightChange, onDraftInput, onDraftChange, onDraftRestore, onSend, onSteer, onEditMessage, onDeleteQueuedMessage, onCancel, onResumeQueue, onClose,
   disabled, disabledReason, providerNotice, focusMessageId, focusRequest, onOpenAgent, onLifecycle, onRename, onResolveCommandApproval, onResolveProductQuestion, modelPicker, headerActions,
 }: ChatProps) {
   const transcript = useRef<HTMLDivElement>(null);
@@ -380,10 +410,10 @@ function Conversation({
   const archived = agent.archivedAt !== undefined;
   const blocked = Boolean(disabled || archived || agent.lifecycleBusy || agent.nativeChild);
   const sending = pendingSends > 0;
-  const readyToSend = !blocked && Boolean(draft.trim());
   const assist = useComposerAssist({ textarea: composerInput, anchor: composerBox, value: draft,
     projectIds: repositoryScope?.map(({ id }) => id) ?? [], disabled: Boolean(agent.lifecycleBusy) });
-  const drop = useFileDrop({ textarea: composerInput, disabled: blocked || Boolean(agent.lifecycleBusy), onError: setError });
+  const drop = useFileDrop({ disabled: blocked || Boolean(agent.lifecycleBusy), onError: setError, scope: `chat:${agent.id}` });
+  const readyToSend = !blocked && (Boolean(draft.trim()) || drop.files.length > 0);
   const hasFocusMessage = agent.messages.some((message) => message.id === focusMessageId);
   const shownInConversation = (detail: string) => agent.messages.some((message) =>
     message.role === "system" && Boolean(message.text) && (message.text.includes(detail) || detail.includes(message.text)));
@@ -552,12 +582,13 @@ function Conversation({
 
   async function send(action: (text: string) => Promise<void> | void) {
     if (!readyToSend) return;
-    const submitted = draftRef.current;
+    const submitted = withAttachments(draftRef.current, drop.files);
     const tooLong = messageLengthProblem(submitted.trim());
     if (tooLong) {
       setError(tooLong);
       return;
     }
+    drop.clear();
     // Clear exactly the submitted text now, so typing during the request starts a new message.
     // Sends run in order; a failure cancels later ones and puts every unsent text back in order.
     updateDraft("");
@@ -613,9 +644,9 @@ function Conversation({
   const editDisabledReason = sending || retrying || agent.status === "working" || agent.canCancel || agent.queueDepth > 0
     ? "Wait for the agent to finish and the queue to empty before editing" : undefined;
 
-  const saveEdit = useCallback(async () => {
+  const saveEdit = useCallback(async (files: AttachedFile[]) => {
     if (!editing || editing.saving || !onEditMessage) return;
-    const text = editing.text.trim();
+    const text = withAttachments(editing.text.trim(), files);
     if (!text) return;
     const tooLong = messageLengthProblem(text);
     if (tooLong) {
@@ -632,6 +663,17 @@ function Conversation({
         error: failure instanceof Error ? failure.message : "The message could not be edited." });
     }
   }, [editing, onEditMessage]);
+
+  const deleteQueued = useCallback(async (messageId: string) => {
+    if (!onDeleteQueuedMessage) return;
+    setError("");
+    try {
+      await onDeleteQueuedMessage(messageId);
+      if (mounted.current) setEditing((current) => current?.id === messageId ? undefined : current);
+    } catch (failure) {
+      if (mounted.current) setError(failure instanceof Error ? failure.message : "The queued message could not be deleted.");
+    }
+  }, [onDeleteQueuedMessage]);
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -712,9 +754,12 @@ function Conversation({
                 {editing?.id === message.id ? (
                   <MessageEditor value={editing.text} saving={editing.saving} error={editing.error}
                     onChange={(text) => setEditing((current) => current && { ...current, text, error: undefined })}
-                    onSave={() => void saveEdit()} onCancel={() => setEditing(undefined)} />
+                    onSave={(files) => void saveEdit(files)} onCancel={() => setEditing(undefined)}
+                    onError={(detail) => setEditing((current) => current && { ...current, error: detail || undefined })} />
                 ) : commandApproval ? (
                   <CommandApprovalCard approval={commandApproval} requestId={message.id} blocked={blocked}
+                    context={commandApproval.status === "pending" && !commandApproval.context && !commandApproval.requestedBy
+                      ? laterReply(agent.messages, message) : undefined}
                     onResolve={onResolveCommandApproval} />
                 ) : <div className="chat-markdown">
                   <MessageMarkdown text={message.text} agentId={agent.id} idPrefix={message.id}
@@ -731,13 +776,15 @@ function Conversation({
               </div>
               <MessageActions message={message} retrying={retrying} retryDisabled={retryDisabled}
                 onRetry={message.id === retryId ? () => void retry(message.id, message.text) : undefined}
-                editDisabledReason={editDisabledReason}
-                onEdit={onEditMessage && !blocked && !editing && message.role === "user" && message.turnId
-                  ? () => setEditing({ id: message.id, text: message.text }) : undefined} />
+                editDisabledReason={message.state === "queued" ? undefined : editDisabledReason}
+                onEdit={onEditMessage && !blocked && !editing && message.role === "user" && (message.turnId || message.state === "queued")
+                  ? () => setEditing({ id: message.id, text: message.text }) : undefined}
+                onDelete={onDeleteQueuedMessage && !blocked && message.role === "user" && message.state === "queued"
+                  ? () => void deleteQueued(message.id) : undefined} />
             </article>
           );
         }), [retry, retryDisabled, retryId, retrying, agent.id, agent.messages, archived, blocked, hiddenMessages, onResolveCommandApproval, onResolveProductQuestion, resolveQuestion, resolvingQuestion,
-          editing, editDisabledReason, onEditMessage, saveEdit]);
+          editing, editDisabledReason, onEditMessage, saveEdit, deleteQueued, onDeleteQueuedMessage]);
 
   const headerStatus = archived ? "Archived" : agent.lifecycleBusy ? "Updating…" : statusLabels[agent.status];
   const headerTone = archived || agent.lifecycleBusy ? "idle" : agent.status;
@@ -870,7 +917,6 @@ function Conversation({
               if (failed) void retry(failed.id, failed.text);
             }}>{retrying ? "Trying again…" : "Try again"}</button>}</p> : null}
         {error && !shownInConversation(error) ? <p className="chat-error" role="alert">{error}</p> : null}
-        {drop.uploading > 0 && <p className="chat-disabled" role="status">Attaching {drop.uploading} file{drop.uploading === 1 ? "" : "s"}…</p>}
         <div ref={composerBox} className="chat-composer-box" {...drop.dropProps}>
           <div className="chat-composer-input">
             <span className="chat-input-prompt" aria-hidden="true">&gt;</span>
@@ -881,6 +927,7 @@ function Conversation({
             {assist.menu}
           </div>
           <div className="chat-composer-actions">
+            <AttachmentPills files={drop.files} uploading={drop.uploading} onRemove={drop.remove} disabled={blocked} />
             {modelPicker}
             {onSteer && <label className="chat-steer-toggle">
               <input type="checkbox" role="switch" aria-label="Steer active turn" checked={steerEnabled}

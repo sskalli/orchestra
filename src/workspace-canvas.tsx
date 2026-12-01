@@ -586,7 +586,8 @@ export function WorkspaceCanvas({
           {layout.teams.flatMap((team, index) => Array.from({ length: team.depth }, (_, ring) => (
             <circle key={`${index}-${ring}`} cx={team.x} cy={team.y} r={radiusAt(ring + 1)} />
           )))}
-          {[...links].map(([id, [child, parent]]) => <line key={id} x1={child.x} y1={child.y} x2={parent.x} y2={parent.y} />)}
+          {[...links].map(([id, [child, parent]]) =>
+            <line key={id} className="swarm-link" x1={child.x} y1={child.y} x2={parent.x} y2={parent.y} />)}
           {signals.map((signal) => {
             const sender = positions.get(signal.senderId);
             const recipient = positions.get(signal.recipientId);
@@ -620,9 +621,8 @@ export function WorkspaceCanvas({
           return (
             <div
               key={agent.id}
-              data-agent-color={color}
               className={`swarm-node ${taskRoot ? "is-task-root" : "is-child"}${selected ? " is-selected" : ""}${showChildStatusIcon ? " is-subtree-only" : ""}`}
-              style={{ left: x, top: y }}
+              style={{ left: x, top: y, "--agent-color": color } as CSSProperties}
               onPointerEnter={() => setHovered(agent.id)}
               onPointerLeave={() => {
                 setHovered((id) => id === agent.id ? null : id);
@@ -676,7 +676,7 @@ export function WorkspaceCanvas({
                   </strong>
                   <div className="swarm-label-subtitle">
                     <span title={describedRole}>{describedRole}</span>
-                    {agent.projectLabel && <span>Project: {agent.projectLabel}</span>}
+                    {agent.projectLabel && <span className="swarm-label-project" title={`Project: ${agent.projectLabel}`}>Project: {agent.projectLabel}</span>}
                   </div>
                 </div>
               </div>

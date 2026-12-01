@@ -13,3 +13,8 @@ export function effectiveAgentStatus(agent: Pick<WorkspaceAgent, "status" | "mes
 export function documentTitle(unseenAlerts: number) {
   return unseenAlerts ? `Orchestra (${unseenAlerts})` : "Orchestra";
 }
+
+/** Pinned tabs hide the title, so unseen alerts also mark the tab's icon. */
+export function documentIcon(unseenAlerts: number) {
+  return unseenAlerts ? "/assets/orchestra-icon-alert.svg" : "/assets/orchestra-icon.svg";
+}

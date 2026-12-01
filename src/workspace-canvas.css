@@ -36,6 +36,8 @@
 .swarm-canvas-guides { z-index: 0; overflow: visible; pointer-events: none; }
 .swarm-canvas-guides circle { fill: none; stroke: #2a2e32; stroke-width: 1; vector-effect: non-scaling-stroke; }
 .swarm-canvas-guides line { stroke: #b9ae94; stroke-width: 1; stroke-dasharray: 5 5; vector-effect: non-scaling-stroke; }
+/* Parent-child links: a row of small round white dots (zero-length dashes with round caps). */
+.swarm-canvas-guides line.swarm-link { stroke: #fff; stroke-width: 1; stroke-dasharray: 0 4; stroke-linecap: round; opacity: .8; }
 .swarm-signal { animation: swarm-signal-fade .35s ease-out forwards; }
 .swarm-canvas-guides .swarm-signal-link { stroke: #b9ae94; stroke-dasharray: 5 5; opacity: .65; }
 
@@ -234,6 +236,15 @@
 }
 
 .swarm-node:not(:hover):not(.is-selected) .swarm-label-subtitle { display: none; }
+
+/* Hovering or focusing a node shows its whole project line, which may list several repositories. */
+.swarm-node:hover .swarm-label-subtitle .swarm-label-project,
+.swarm-team-label-content:focus-within .swarm-label-subtitle .swarm-label-project {
+  width: max-content;
+  max-width: 480px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 
 .swarm-canvas-controls {
   position: absolute;
