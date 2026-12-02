@@ -519,13 +519,6 @@ function WorkspaceView({ snapshot, connected, mode, signals }: { snapshot: Snaps
       }
     }
 
-    const settings = agent.modelSettings;
-    const model = settings?.reportedModel ?? settings?.requestedModel;
-    const effort = settings?.reportedEffort;
-    const modelLabel = [model, effort && `${effort} effort`].filter(Boolean).join(" · ");
-
-    const usage = snapshot.usage ? usageLabel(snapshot.usage.byAgent[agent.id], "Tokens") : undefined;
-
     return <WorkspaceChat
       key={agent.id}
       agent={agent}
@@ -542,11 +535,9 @@ function WorkspaceView({ snapshot, connected, mode, signals }: { snapshot: Snaps
         : undefined}
       projectLabel={agent.nativeChild && snapshot.projects.length > 1 ? agent.projectId : undefined}
       repositoryScope={repositories?.length ? repositories : undefined}
-      modelLabel={modelLabel}
       modelPicker={agent.nativeChild || agent.archivedAt !== undefined ? undefined : <ModelPicker settings={agent.modelSettings}
         busy={agent.status === "working" || Boolean(agent.canCancel)} disabled={Boolean(agent.lifecycleBusy)}
         onChange={(change) => send({ type: "setModel", agentId: agent.id, ...change })} />}
-      usageLabel={usage}
       draft={drafts[agent.id] ?? ""}
       composerHeight={composerSizes.agent}
       onComposerHeightChange={(height) => {

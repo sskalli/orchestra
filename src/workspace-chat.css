@@ -39,27 +39,6 @@
 }
 
 .chat-header .chat-agent-title { display: flex; align-items: baseline; gap: 7px; justify-self: start; max-width: 100%; }
-.chat-header-copy:has(> .chat-agent-tooltip) { position: relative; }
-.chat-agent-tooltip {
-  position: absolute;
-  z-index: 5;
-  top: 100%;
-  left: 0;
-  display: none;
-  width: max-content;
-  max-width: min(250px, calc(100vw - 48px));
-  padding: var(--sw-popover-padding);
-  border: 1px solid var(--sw-line);
-  border-radius: var(--sw-popover-radius);
-  background: var(--sw-popover-bg);
-  box-shadow: 0 6px 16px #0006;
-  font-size: var(--sw-popover-font);
-  line-height: 1.5;
-  overflow-wrap: anywhere;
-  pointer-events: none;
-}
-.chat-agent-title:is(:hover, :focus-visible) + .chat-agent-tooltip { display: grid; gap: 3px; }
-.chat-agent-tooltip span { white-space: pre-line; color: var(--sw-muted); }
 .chat-agent-name { overflow: hidden; text-overflow: ellipsis; }
 .chat-rename {
   position: relative;
@@ -567,6 +546,12 @@
 .chat-markdown > :last-child { margin-bottom: 0; }
 
 .chat-message--assistant { color: var(--text-primary); }
+/* The agent message under the pointer stands out from its neighbours. */
+.chat-message--assistant > .chat-message-content { transition: background-color .12s ease, border-color .12s ease; }
+.chat-message--assistant:is(:hover, :focus-within) > .chat-message-content {
+  border-inline-start-color: var(--panel-border);
+  background: var(--inbox-row-hover);
+}
 .chat-message--system { color: var(--text-primary); }
 .chat-message--system:is(.chat-message--error, .chat-message--action, .chat-message--warning, .chat-message--notice, .chat-message--success, .chat-message--git) > .chat-message-content {
   padding-block: 8px;
