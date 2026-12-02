@@ -44,7 +44,7 @@ test("custom providers run and resume direct tasks with isolated state and crede
   await runtime.start();
   assert.equal(runtime.snapshot().provider.state, "ready", runtime.snapshot().provider.message);
   assert.equal(runtime.snapshot().modelProvider, "company");
-  const taskId = String(await runtime.command({ type: "createTask", name: "Custom task", projectIds: [] }));
+  const taskId = String(await runtime.command({ type: "createTask", name: "Custom task" }));
   await runtime.command({ type: "send", agentId: taskId, text: "Draft a short heading." });
   await waitForReply(taskId, "A solo release heading.");
   assert.equal(defaultStore.load(), undefined);

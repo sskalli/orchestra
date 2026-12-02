@@ -15,17 +15,13 @@ import { messageLengthProblem, OrderedSends, restoredDraft, retryableMessageId }
 import "./workspace-chat.css";
 
 type ChatAgent = WorkspaceAgent;
-type RepositoryScope = { id: string; path?: string };
 type ResolveCommandApproval = (requestId: string, decision: ApprovalChoice) => Promise<void>;
 
 type ChatProps = {
   agent: ChatAgent;
   projectLabel?: string;
-  repositoryScope?: RepositoryScope[];
-  modelLabel?: string;
   /** The model and effort picker, shown first in the composer toolbar. */
   modelPicker?: ReactNode;
-  usageLabel?: string;
   draft: string;
   composerHeight?: number;
   onComposerHeightChange: (height: number) => void;
@@ -264,7 +260,7 @@ function MessageEditor({ value, saving, error, onChange, onSave, onCancel, onErr
 }
 
 function Conversation({
-  agent, projectLabel, repositoryScope, modelLabel, usageLabel, draft: initialDraft, composerHeight, onComposerHeightChange, onDraftInput, onDraftChange, onDraftRestore, onSend, onSteer, onEditMessage, onDeleteQueuedMessage, onCancel, onResumeQueue, onClose,
+  agent, projectLabel, draft: initialDraft, composerHeight, onComposerHeightChange, onDraftInput, onDraftChange, onDraftRestore, onSend, onSteer, onEditMessage, onDeleteQueuedMessage, onCancel, onResumeQueue, onClose,
   disabled, disabledReason, providerNotice, focusMessageId, focusRequest, onOpenAgent, onLifecycle, onRename, onResolveCommandApproval, onResolveProductQuestion, modelPicker, headerActions,
 }: ChatProps) {
   const transcript = useRef<HTMLDivElement>(null);
@@ -410,8 +406,7 @@ function Conversation({
   const archived = agent.archivedAt !== undefined;
   const blocked = Boolean(disabled || archived || agent.lifecycleBusy || agent.nativeChild);
   const sending = pendingSends > 0;
-  const assist = useComposerAssist({ textarea: composerInput, anchor: composerBox, value: draft,
-    projectIds: repositoryScope?.map(({ id }) => id) ?? [], disabled: Boolean(agent.lifecycleBusy) });
+  const assist = useComposerAssist({ textarea: composerInput, anchor: composerBox, value: draft, disabled: Boolean(agent.lifecycleBusy) });
   const drop = useFileDrop({ disabled: blocked || Boolean(agent.lifecycleBusy), onError: setError, scope: `chat:${agent.id}` });
   const readyToSend = !blocked && (Boolean(draft.trim()) || drop.files.length > 0);
   const hasFocusMessage = agent.messages.some((message) => message.id === focusMessageId);
@@ -789,14 +784,6 @@ function Conversation({
   const headerStatus = archived ? "Archived" : agent.lifecycleBusy ? "Updating…" : statusLabels[agent.status];
   const headerTone = archived || agent.lifecycleBusy ? "idle" : agent.status;
   const showWorkingIndicator = !archived && (headerTone === "working" || agent.canCancel);
-  const agentTooltipId = useId();
-  const nameTooltip = [
-    projectLabel && `Project: ${projectLabel}`,
-    repositoryScope && `Repositories: ${repositoryScope.map(({ id }) => id).join(", ")}`,
-    agent.directTask && (repositoryScope ? "Read & write in selected repositories" : "General chat"),
-    modelLabel,
-    usageLabel,
-  ].filter(Boolean).join("\n");
 
   return (
     <section ref={chat} className="workspace-chat" aria-label={`${recipient} chat`}>
@@ -819,15 +806,11 @@ function Conversation({
               {renameError && <span className="chat-rename-error" id={renameErrorId} role="alert">{renameError}</span>}
             </form>
           ) : <>
-            <h2 ref={title} className="chat-agent-title" tabIndex={0} aria-describedby={agentTooltipId}>
+            <h2 ref={title} className="chat-agent-title" tabIndex={-1}>
               <span className="chat-agent-name">{displayName}</span>
               <span className="chat-agent-divider" aria-hidden="true">|</span>
               <span className="chat-agent-status" data-status={headerTone}>{headerStatus.toLowerCase()}</span>
             </h2>
-            <div className="chat-agent-tooltip" id={agentTooltipId} role="tooltip">
-              <strong>{displayName}</strong>
-              {nameTooltip && <span>{nameTooltip}</span>}
-            </div>
           </>}
         </div>
         {headerActions}
@@ -921,7 +904,7 @@ function Conversation({
           <div className="chat-composer-input">
             <span className="chat-input-prompt" aria-hidden="true">&gt;</span>
             <textarea ref={composerInput} aria-label={`Message ${recipient}`} enterKeyHint="send" {...assist.inputProps}
-              placeholder={repositoryScope?.length ? "Ask a question or describe a change" : "Message the agent"} rows={2}
+              placeholder="Ask a question or describe a change" rows={2}
               disabled={Boolean(agent.lifecycleBusy)} value={draft}
               onChange={(event) => updateDraft(event.target.value)} onBlur={() => { assist.onBlur(); flushDraft(); }} onKeyDown={handleComposerKey} />
             {assist.menu}

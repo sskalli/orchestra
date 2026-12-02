@@ -17,7 +17,7 @@ const usage = `Usage:
 
 Add --desktop to open the workspace in the Orchestra desktop window instead of the browser.
 \`orchestra --desktop\` alone reopens the last desktop workspace, or asks for one.
-Without a path, Orchestra opens the current Git repository.
+Without a path, Orchestra opens the current folder. A folder may be one repository or hold several.
 Codex starts on port 4317 and Claude on 4327; each moves to the next free port.`;
 
 async function confirm(question) {

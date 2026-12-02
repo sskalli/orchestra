@@ -65,7 +65,7 @@ test("Claude reads attachments without asking, but nothing else nearby", async (
   const server = new ClaudeAppServer(undefined, (() => { throw new Error("unused"); }) as any, { readableRoots: [root] });
   const handler = (server as any).permissionHandler("thread-1");
   (server as any).runs.set("thread-1", { finished: false, turn: { id: "turn-1" }, requests: new Set(),
-    writeTurn: false, toolFolders: new Map(), agentNames: new Map() });
+    writeTurn: false, writable: [], toolFolders: new Map(), agentNames: new Map() });
   // Anything not allowed outright goes to the user, who declines here.
   const asked: string[] = [];
   (server as any).request = async (method: string) => { asked.push(method); return { decision: "decline" }; };

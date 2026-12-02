@@ -1,14 +1,17 @@
 import { demoTasks } from "./workspace-demo.ts";
 import { WorkspaceUsage } from "./workspace-usage.ts";
 import { randomUUID } from "node:crypto";
-import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { mkdirSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { AppServer, codexCommand, safeError, type ProviderServer } from "./app-server.ts";
 import { ClaudeAppServer, claudeProviderId } from "./claude-app-server.ts";
 import { toolCacheFolders } from "./workspace-permissions.ts";
 import { agentColorPattern, randomAgentColor } from "./workspace-agent-appearance.ts";
 import type { Event, Id, Thread, Turn } from "./app-server.ts";
-import { deleteRef, describeGitActivity, forkPoint, gitCommonDirectory, listWorktrees, readRefState, snapshotCheckout } from "./workspace-git-activity.ts";
+import { deleteRef, describeGitActivity, forkPoint, listWorktrees, readRefState, snapshotCheckout } from "./workspace-git-activity.ts";
+import { discoverRepositories, insideFolder, realLocation, repositoryContaining } from "./workspace-repositories.ts";
+import type { WorkspaceRepository } from "./workspace-repositories.ts";
 import type { RefState } from "./workspace-git-activity.ts";
 import { chooseModelSettings, modelOptions, newTaskEffortFor, recordReportedModel, selectModelSettings, turnModelParams, validateEffort, withDefaultEffort } from "./workspace-models.ts";
 import type { ModelCatalog, ModelSettings, ProviderModel, ReportedModel } from "./workspace-models.ts";
@@ -59,6 +62,8 @@ export type PermissionApproval = {
   network?: string;
   /** Folders that Allow for this task also lets later turns write, shown on the card before the user decides. */
   grantPaths?: string[];
+  /** Workspace repositories among those folders; allowing them starts the task's Git tracking there. */
+  grantRepositories?: string[];
   choices?: ApprovalChoice[];
   declineStopsTurn?: boolean;
 };
@@ -72,13 +77,16 @@ export type WorkspaceAgent = {
   duty?: Duty;
   modelSettings?: ModelSettings;
   nativeChild?: true;
-  /** A task the user talks to directly, scoped to the repositories it may read and write. */
-  directTask?: { projectIds: string[] };
-  /** Folders outside the selected repositories that the user allowed this task to write for the rest of the task. */
+  /**
+   * A task the user talks to directly. It reads every workspace folder; `projectIds` lists the repositories the user
+   * allowed it to write, and `folder` is its own working folder, fixed for the task so its sessions can resume.
+   */
+  directTask?: { projectIds: string[]; folder?: string };
+  /** Folders outside the workspace repositories that the user allowed this task to write for the rest of the task. */
   grantedPaths?: string[];
   /** A subagent's node color, as #rrggbb, picked at random when it appears. Main chats are always green. */
   color?: string;
-  /** The commit each selected checkout had when the task first ran, to show the task's edits there. */
+  /** The commit each writable checkout had when the task could first write it, to show the task's edits there. */
   checkoutBases?: { projectId: string; base: string }[];
   /** Linked worktrees that appeared while the task or its subagents ran, with the commit each one forked from. */
   taskWorktrees?: { projectId: string; path: string; base: string; branch?: string }[];
@@ -109,7 +117,7 @@ export type WorkspaceSnapshot = {
 };
 export type AgentSignal = { id: string; senderId: string; recipientId: string };
 export type WorkspaceCommand =
-  | { type: "createTask"; name: string; projectIds: string[]; model?: string | null; effort?: string | null }
+  | { type: "createTask"; name: string; model?: string | null; effort?: string | null }
   | { type: "setModel"; agentId: string; model?: string | null; effort?: string | null }
   | { type: "answerProductQuestion"; agentId: string; questionId: string; text: string }
   | { type: "resolveProductQuestion"; agentId: string; questionId: string }
@@ -126,14 +134,15 @@ type Duty = "lead" | "coder" | "reviewer" | "tester" | "analyser" | "designer" |
 type Run = {
   turn?: Turn;
   message: WorkspaceMessage;
-  commandApprovals?: Map<Id, { message: WorkspaceMessage; responses: ApprovalResponses }>;
+  /** Pending approvals; `resolving` is set while an allowed repository is being read before the reply. */
+  commandApprovals?: Map<Id, { message: WorkspaceMessage; responses: ApprovalResponses; resolving?: boolean }>;
   fileChanges?: Map<string, string[]>;
   interrupting?: boolean;
   /** Background subagents the provider is still running after the agent ended its response. */
   awaitingSubagents?: number;
   demoTimer?: ReturnType<typeof setTimeout>;
 };
-type ApprovalResponses = { approve?: object; approveForSession?: object; decline: object };
+type ApprovalResponses = { approve?: object; approveForSession?: object & Record<string, unknown>; decline: object };
 type ApprovalOffer = { view: Omit<PermissionApproval, "status">; responses: ApprovalResponses };
 type AgentSession = {
   agent: WorkspaceAgent;
@@ -170,7 +179,6 @@ const taskToolVersion = 17;
 const legacyQuestionResolutionPrefix = "Resolve product question: ";
 const unresolvedSubagentPrefix = "Subagent activity is unresolved. ";
 const legacyUnresolvedSubagentPrefix = "Codex subagent activity is unresolved. ";
-const maxSkillCatalogs = 16;
 /** How long a Codex turn waits for an unloaded skill list before sending "/name" as plain text. */
 const skillLookupTimeoutMs = 5_000;
 const workspaceThreadConfig = { "features.multi_agent": true, "features.multi_agent_v2": true };
@@ -313,7 +321,10 @@ function upgradeSavedTask(agent: WorkspaceAgent) {
   if (worktrees.length) agent.taskWorktrees = worktrees;
   if (Array.isArray(legacy.checkoutEdits) && !agent.checkoutBases) agent.checkoutBases = legacy.checkoutEdits;
   for (const key of ["candidate", "directCandidates", "scopedWorktrees", "checkoutEdits", "integration"]) delete legacy[key];
-  if (agent.directTask) agent.directTask = { projectIds: agent.directTask.projectIds };
+  if (agent.directTask) {
+    const { projectIds, folder } = agent.directTask;
+    agent.directTask = { projectIds, ...(typeof folder === "string" && isAbsolute(folder) ? { folder } : {}) };
+  }
   for (const entry of agent.messages) {
     const old = entry as WorkspaceMessage & { implementationRequest?: { status?: string } };
     if (!old.implementationRequest) continue;
@@ -350,9 +361,10 @@ export class WorkspaceRuntime {
   private closed = false;
 
   private readonly createServer?: () => ProviderServer;
-  private readonly skillCatalogs = new Map<string, SkillCatalog>();
-  /** Each repository's shared Git directory, read once. */
-  private readonly gitDirectories = new Map<string, string | undefined>();
+  private skillList?: SkillCatalog;
+  /** The repositories in the workspace folders, read again at each turn start. */
+  private repositories: WorkspaceRepository[] = [];
+  private repositoryScan?: Promise<void>;
   /** Git readings in progress, so closing and tests can wait for them. */
   private readonly gitChecks = new Set<Promise<void>>();
 
@@ -406,41 +418,26 @@ export class WorkspaceRuntime {
     });
   }
 
-  /** Turns run in the task's repositories, or a temporary directory for a general chat, so project skills follow that scope. */
-  private skillCatalog(projectIds: readonly string[]) {
-    const ids = [...new Set(projectIds)];
-    const paths = new Map(this.projects.map(({ id, path }) => [id, path]));
-    if (ids.some((id) => !paths.has(id))) throw new Error("Unknown repository.");
-    // Claude Code loads project skills only from its working directory, the task's first repository;
-    // Codex loads them from every directory, so any order of the same repositories shares one list.
-    const scope = this.engine === "claude" ? ids.slice(0, 1) : ids.sort();
-    const cwds = scope.map((id) => paths.get(id)!);
-    if (!cwds.length) cwds.push(tmpdir());
-    const key = cwds.join("\n");
-    let catalog = this.skillCatalogs.get(key);
-    if (catalog) {
-      // Keep recently used scopes last so the least recently used one is evicted first.
-      this.skillCatalogs.delete(key);
-    } else {
-      catalog = new SkillCatalog(async () => normalizeSkills(
-        await this.server!.call<ProviderSkillsResponse>("skills/list", { cwds }, 30_000)));
-      if (this.skillCatalogs.size >= maxSkillCatalogs) this.skillCatalogs.delete(this.skillCatalogs.keys().next().value!);
-    }
-    this.skillCatalogs.set(key, catalog);
-    return catalog;
+  /** Every task reads all workspace folders, so the skills of all of them apply. */
+  private skillCatalog() {
+    // Claude Code loads project skills only from its working folder, each task's own folder, so it offers the user's
+    // skills; Codex lists every workspace folder's skills.
+    const cwds = this.engine === "claude" ? [tmpdir()] : this.workspaceFolders();
+    return this.skillList ??= new SkillCatalog(async () => normalizeSkills(
+      await this.server!.call<ProviderSkillsResponse>("skills/list", { cwds }, 30_000)));
   }
 
-  /** The skills and slash commands the engine offers for "/" autocomplete in a task with these repositories. */
-  async skills(projectIds: readonly string[] = []): Promise<WorkspaceSkill[]> {
+  /** The skills and slash commands the engine offers for "/" autocomplete. */
+  async skills(): Promise<WorkspaceSkill[]> {
     if (this.demo) return demoSkills;
     if (!this.server || this.closed) throw new Error(`${this.engineName} is still starting.`);
-    return this.skillCatalog(projectIds).list();
+    return this.skillCatalog().list();
   }
 
   /** Message input; Codex also gets the skill item for a leading "/skill", since it does not parse slash names itself. */
   private async userInput(session: AgentSession, text: string, message: string) {
     if (this.engine !== "codex" || !message.startsWith("/")) return input(text);
-    const catalog = this.skillCatalog(session.agent.directTask?.projectIds ?? []);
+    const catalog = this.skillCatalog();
     // A scope nobody opened the menu for has no list yet; load it rather than silently dropping the skill.
     let timer: ReturnType<typeof setTimeout> | undefined;
     const skills = catalog.known ?? await Promise.race([
@@ -463,7 +460,7 @@ export class WorkspaceRuntime {
     let owner = agents.find(({ id }) => id === agentId);
     for (let depth = 0; owner?.parentId && depth < 16; depth++) owner = agents.find(({ id }) => id === owner!.parentId) ?? owner;
     const own = owner ? [...worktrees(owner),
-      ...(owner.directTask?.projectIds ?? []).map((id) => this.projects.find((project) => project.id === id)?.path)] : [];
+      ...(owner.directTask?.projectIds ?? []).map((id) => this.repositoryPath(id))] : [];
     return [...new Set([...own, ...this.projects.map(({ path }) => path), ...agents.flatMap(worktrees)]
       .filter((path): path is string => typeof path === "string" && path.length > 0))];
   }
@@ -521,7 +518,7 @@ export class WorkspaceRuntime {
       this.usageIssue = "Usage tracking is unavailable because its local records could not be read.";
     }
     const server: ProviderServer = this.createServer?.() ?? (this.engine === "claude"
-      ? new ClaudeAppServer(this.store?.claudeJournalPath, undefined, { readableRoots: this.store ? [this.store.attachmentsPath] : [] })
+      ? new ClaudeAppServer(this.store?.claudeJournalPath, undefined, { readableRoots: [...(this.store ? [this.store.attachmentsPath] : []), ...this.projects.map(({ path }) => path)] })
       : new AppServer(this.state.project.path));
     this.server = server;
     server.onEvent = (event) => this.onEvent(event);
@@ -597,7 +594,7 @@ export class WorkspaceRuntime {
 
   async command(command: WorkspaceCommand) {
     if (this.closed) throw new Error("The workspace is closed.");
-    if (command.type === "createTask") return this.createDirectTask(command.name, command.projectIds, command);
+    if (command.type === "createTask") return this.createDirectTask(command.name, command);
     const session = this.sessions.get(command.agentId);
     if (!session) throw new Error("This conversation no longer exists.");
     if (session.agent.nativeChild) throw new Error(`Use the owning task to interact with this ${this.engineName} subagent.`);
@@ -619,7 +616,7 @@ export class WorkspaceRuntime {
       return;
     }
     if (command.type === "resolveCommandApproval") {
-      this.resolveCommandApproval(session, command.requestId, command.decision);
+      await this.resolveCommandApproval(session, command.requestId, command.decision);
       return;
     }
     if (command.type === "cancel") {
@@ -886,15 +883,11 @@ export class WorkspaceRuntime {
     return this.modelCatalogRequest;
   }
 
-  private async createDirectTask(name: string, projectIds: string[], choice: { model?: string | null; effort?: string | null } = {}) {
+  private async createDirectTask(name: string, choice: { model?: string | null; effort?: string | null } = {}) {
     if (!this.available || this.demo || this.storageFailed) {
       throw new Error(`${this.engineName} must be ready to create a task.`);
     }
     const title = this.taskName(name);
-    if (!Array.isArray(projectIds) || new Set(projectIds).size !== projectIds.length ||
-        projectIds.some((id) => !this.projects.some((project) => project.id === id))) {
-      throw new Error("Choose distinct configured repositories.");
-    }
     if ([...this.sessions.values()].filter((entry) => this.isActive(entry)).length >= 30) {
       throw new Error("The workspace has reached its 30-session limit.");
     }
@@ -905,10 +898,11 @@ export class WorkspaceRuntime {
       : newTaskEffortFor(choice.model === undefined ? initial.requestedModel : choice.model, this.cachedModelCatalog());
     const modelSettings = await this.chooseModel(initial, { ...choice, ...(effort ? { effort } : {}) });
     const session = this.createAgent(randomUUID(), title, "worker");
-    session.agent.projectId = projectIds[0];
-    session.agent.directTask = { projectIds: [...projectIds] };
+    const folder = this.store ? join(this.store.taskFoldersPath, session.agent.id) : join(tmpdir(), "orchestra-tasks", session.agent.id);
+    session.agent.directTask = { projectIds: [], folder };
     session.agent.modelSettings = modelSettings;
     try {
+      mkdirSync(folder, { recursive: true, mode: 0o700 });
       await this.attachThread(session);
       if (this.storageFailed) throw new Error("Orchestra could not save the new task.");
       return session.agent.id;
@@ -922,7 +916,7 @@ export class WorkspaceRuntime {
   }
 
   /** Where a task's edits can be reviewed. Subagent chats show their task's changes. */
-  diffSources(agentId: string): DiffSource[] | "general" | undefined {
+  diffSources(agentId: string): DiffSource[] | undefined {
     let session = this.sessions.get(agentId);
     if (!session) return undefined;
     const visited = new Set([agentId]);
@@ -933,16 +927,16 @@ export class WorkspaceRuntime {
       session = parent;
     }
     const { agent } = session;
-    if (!agent.directTask?.projectIds.length) return agent.directTask ? "general" : [];
+    if (!agent.directTask?.projectIds.length) return [];
     const sources: DiffSource[] = [];
     const add = (source: DiffSource) => {
       if (!sources.some(({ path }) => path === source.path)) sources.push(source);
     };
     for (const projectId of agent.directTask.projectIds) {
-      const project = this.projects.find(({ id }) => id === projectId);
-      if (!project) continue;
+      const path = this.repositoryPath(projectId);
+      if (!path) continue;
       const checkout = agent.checkoutBases?.find((entry) => entry.projectId === projectId);
-      if (checkout) add({ projectId, mode: "checkout", path: project.path, base: checkout.base });
+      if (checkout) add({ projectId, mode: "checkout", path, base: checkout.base });
       for (const entry of agent.taskWorktrees ?? []) {
         if (entry.projectId === projectId) add({ projectId, mode: "worktree", path: entry.path, base: entry.base, ...(entry.branch ? { branch: entry.branch } : {}) });
       }
@@ -1044,8 +1038,12 @@ export class WorkspaceRuntime {
         this.trackUsage((usage) => usage.removeAgents([...ids]));
         for (const entry of affected) {
           for (const projectId of entry.agent.directTask?.projectIds ?? []) {
-            const project = this.projects.find(({ id }) => id === projectId);
-            if (project) void deleteRef(project.path, taskStartRef(entry.agent.id));
+            const path = this.repositoryPath(projectId);
+            if (path) void deleteRef(path, taskStartRef(entry.agent.id));
+          }
+          const folder = entry.agent.directTask?.folder;
+          if (folder && this.store && dirname(folder) === this.store.taskFoldersPath) {
+            try { rmSync(folder, { recursive: true, force: true }); } catch {}
           }
         }
       } else {
@@ -1156,14 +1154,19 @@ export class WorkspaceRuntime {
     for (const { agent } of saved) {
       upgradeSavedTask(agent);
       if (agent.directTask) {
-        if (this.projects.length === 1 && agent.directTask.projectIds.length === 1) {
-          agent.projectId = this.projects[0].id;
-          agent.directTask.projectIds = [agent.projectId];
-          for (const entry of [...(agent.taskWorktrees ?? []), ...(agent.checkoutBases ?? [])]) entry.projectId = agent.projectId;
+        // A single-repository workspace keeps its tasks when only the repository's ID changes.
+        const [only] = agent.directTask.projectIds;
+        if (this.projects.length === 1 && agent.directTask.projectIds.length === 1 && !configuredIds.has(only) && !only.includes("/")) {
+          if (agent.projectId) agent.projectId = this.projects[0].id;
+          agent.directTask.projectIds = [this.projects[0].id];
+          for (const entry of [...(agent.taskWorktrees ?? []), ...(agent.checkoutBases ?? [])]) entry.projectId = this.projects[0].id;
         }
+        // Tasks saved before workspace-wide access ran in their first selected repository, or a temporary folder.
+        agent.directTask.folder ??= agent.directTask.projectIds.length
+          ? this.projects.find(({ id }) => id === agent.directTask!.projectIds[0])?.path ?? tmpdir() : tmpdir();
         const ids = agent.directTask.projectIds;
-        if (agent.parentId || agent.nativeChild || agent.projectId !== ids[0] ||
-            new Set(ids).size !== ids.length || ids.some((id) => !configuredIds.has(id))) {
+        if (agent.parentId || agent.nativeChild || new Set(ids).size !== ids.length ||
+            ids.some((id) => !configuredIds.has(id) && !this.nestedRepositoryPath(id))) {
           throw new Error(`Saved task ${agent.name} has an invalid repository scope.`);
         }
         // A location Orchestra cannot use is left out of the changes view rather than blocking the workspace.
@@ -1231,7 +1234,7 @@ export class WorkspaceRuntime {
       }>("thread/resume", {
         threadId, cwd: this.sessionCwd(session), modelProvider: this.providerId,
         model: settings.reportedModel ?? settings.requestedModel,
-        ...this.threadPermissions(session),
+        ...this.threadPermissions(),
         config: workspaceThreadConfig,
         developerInstructions: this.instructions(session),
         excludeTurns: true,
@@ -1287,48 +1290,62 @@ export class WorkspaceRuntime {
     }
   }
 
+  /** The task's own working folder, fixed for the task, since a Claude Code session resumes only in its folder. */
   private sessionCwd(session: AgentSession) {
-    if (!session.agent.projectId) return tmpdir();
-    return this.projectForAgent(session).path;
+    const folder = session.agent.directTask?.folder ?? tmpdir();
+    // State cleanup or a reboot (for a folder under the temporary directory) may have removed it.
+    try { mkdirSync(folder, { recursive: true, mode: 0o700 }); } catch {}
+    return folder;
   }
 
-  private projectForAgent(session: AgentSession) {
-    return this.projectById(session.agent.projectId);
-  }
-
-  private projectById(projectId: string | undefined) {
-    const project = this.projects.find((entry) => entry.id === projectId);
-    if (!project) throw new Error("This agent has no configured project.");
-    return project;
-  }
-
-  private threadPermissions(session: AgentSession) {
-    const roots = this.directTaskReadRoots(session);
+  private threadPermissions() {
     return {
-      ...(roots.length ? { runtimeWorkspaceRoots: roots } : { environments: [] }),
+      runtimeWorkspaceRoots: this.workspaceFolders(),
       sandbox: "read-only", approvalPolicy: "on-request", approvalsReviewer: "user",
     };
   }
 
-  private directTaskReadRoots(session: AgentSession) {
-    return session.agent.directTask!.projectIds.map((id) => this.projects.find((project) => project.id === id)!.path);
+  /** Every task reads all workspace folders. */
+  private workspaceFolders() {
+    return this.projects.map(({ path }) => path);
+  }
+
+  /** A repository found inside a plain workspace folder, by its `<folder ID>/<relative path>` ID. */
+  private nestedRepositoryPath(id: string) {
+    const project = this.projects.find((entry) => id.startsWith(entry.id + "/"));
+    if (!project) return undefined;
+    const path = resolve(project.path, id.slice(project.id.length + 1));
+    return insideFolder(project.path, path) && path !== project.path ? path : undefined;
+  }
+
+  /** Where a repository the task may write is, by its ID. */
+  private repositoryPath(id: string) {
+    return this.repositories.find((entry) => entry.id === id)?.path ?? this.projects.find((entry) => entry.id === id)?.path ??
+      this.nestedRepositoryPath(id);
+  }
+
+  /** Reads the workspace folders' repositories again, once at a time, so checkouts added since are known. */
+  private refreshRepositories() {
+    this.repositoryScan ??= discoverRepositories(this.projects).then((found) => { this.repositories = found; })
+      .catch(() => {}).finally(() => { this.repositoryScan = undefined; });
+    return this.repositoryScan;
   }
 
   private instructions(session: AgentSession) {
-    const roots = session.agent.directTask!.projectIds.map((id) => this.projects.find((project) => project.id === id)!);
     return "Work directly with the user in this task. " +
-      (roots.length ? `The selected repositories are ${JSON.stringify(roots)}. ` +
-        "You can read and write them, including their Git data, for the whole task: create linked worktrees, branches and commits yourself. " +
-        "Discuss and plan first when the request is open. For code changes, work in a linked worktree under <repository>/.worktrees/<short-name> on a new branch " +
-        "(add .worktrees/ to .git/info/exclude if it is not ignored yet), commit there with clear messages, and leave the main checkout as the user left it unless they ask you to change it. " +
-        "Do not open pull requests. Push or publish a branch only when the user asks; pushing needs network access, which the user approves in the workspace. Orchestra shows your commits and pushes in the chat. "
-        : "No repositories are selected. ") +
+      `You can read every folder of this workspace: ${JSON.stringify(this.projects)}. ` +
+      `Your working folder is ${JSON.stringify(this.sessionCwd(session))}. Change to a repository before working in it, and follow its AGENTS.md or CLAUDE.md. ` +
+      "The first time you write to a repository, the user is asked once; after they allow it for the task, you can write that repository and its Git data without asking again. " +
+      "orchestra_repository_access lists the workspace repositories and the ones you can already write. " +
+      "Discuss and plan first when the request is open. For code changes, work in a linked worktree under <repository>/.worktrees/<short-name> on a new branch " +
+      "(add .worktrees/ to .git/info/exclude if it is not ignored yet), commit there with clear messages, and leave the main checkout as the user left it unless they ask you to change it. " +
+      "Do not open pull requests. Push or publish a branch only when the user asks; pushing needs network access, which the user approves in the workspace. Orchestra shows your commits and pushes in the chat. " +
       "Use raise_product_decision if you need the user to choose, then end the turn. " +
       "When orchestra_pending_questions is supplied, use its question IDs and the resolution tool it indicates only if the current user reply answers that question. Leave unrelated questions open. " +
       "If a user message answers or sets aside a question you raised, including one sent while you were working, call resolve_product_question with that question's ID so the task stops waiting for an answer. " +
       "Never ask the user to type a trigger phrase to continue. " +
       "When the user asks you to change a path outside these folders, or to run something the sandbox blocks, do not stop at the sandbox error or ask the user to change settings. " +
-      "Request the access you need through the normal approval flow, with a one-sentence reason. To write outside the selected repositories, request a permission for the whole folder " +
+      "Request the access you need through the normal approval flow, with a one-sentence reason. To write outside the workspace repositories, request a permission for the whole folder " +
       "you need rather than for each file or command: the user can allow a folder once for the rest of the task. " +
       "The user approves or declines each request in the workspace. Make these requests from this task rather than a subagent. " +
       "Follow the repository instructions. Run the relevant checks for your changes and report the results and any blockers concisely.";
@@ -1355,7 +1372,7 @@ export class WorkspaceRuntime {
       cwd: this.sessionCwd(session),
       model: settings.reportedModel ?? settings.requestedModel,
       modelProvider: this.providerId,
-      ...this.threadPermissions(session),
+      ...this.threadPermissions(),
       config: workspaceThreadConfig,
       ephemeral: false,
       dynamicTools: [decisionTool, resolveQuestionTool],
@@ -1374,15 +1391,15 @@ export class WorkspaceRuntime {
   }
 
   private directTaskTurnScope(session: AgentSession) {
-    const roots = this.directTaskReadRoots(session);
     const writable = this.directTaskWriteRoots(session);
     return {
-      cwd: roots[0] ?? tmpdir(),
-      ...(roots.length ? { runtimeWorkspaceRoots: roots } : { environments: [] }),
+      cwd: this.sessionCwd(session),
+      runtimeWorkspaceRoots: this.workspaceFolders(),
       sandboxPolicy: writable.length
-        // Codex can only turn the network fully on or off, so repository tasks get it on; Claude ignores this flag and
-        // allows only the repositories' Git remotes and package registries. Codex also writes the tool caches, which
-        // Claude adds to its own sandbox without making them folders its file tools may edit.
+        // A task that may write somewhere gets the network on, because Codex can only turn it fully on or off; Claude
+        // ignores this flag and allows only the writable repositories' Git remotes and package registries. Codex also
+        // writes the tool caches, which Claude adds to its own sandbox without making them folders its file tools may edit.
+        // A task with nothing to write yet stays read-only and offline.
         ? { type: "workspaceWrite", writableRoots: this.engine === "codex" ? [...new Set([...writable, ...toolCacheFolders()])] : writable,
           networkAccess: true, excludeTmpdirEnvVar: false, excludeSlashTmp: false }
         : { type: "readOnly", networkAccess: false },
@@ -1390,13 +1407,29 @@ export class WorkspaceRuntime {
   }
 
   /**
-   * A repository task writes its selected checkouts from the first turn. Their shared Git directories are listed
-   * as well, because the sandbox otherwise keeps .git read-only and every commit or worktree would need approval.
+   * The repositories the user allowed the task to write, and any other folders allowed for it. A repository's shared
+   * Git directory is granted with it, because the sandbox otherwise keeps .git read-only and every commit or worktree
+   * would need approval.
    */
   private directTaskWriteRoots(session: AgentSession) {
-    const repositories = this.directTaskReadRoots(session);
-    const gitDirectories = repositories.map((path) => this.gitDirectories.get(path)).filter((path): path is string => Boolean(path));
-    return [...new Set([...repositories, ...gitDirectories, ...(session.agent.grantedPaths ?? [])])];
+    const repositories = (session.agent.directTask?.projectIds ?? []).flatMap((id) =>
+      [this.repositoryPath(id), this.repositories.find((entry) => entry.id === id)?.gitDirectory]);
+    return [...new Set([...repositories.filter((path): path is string => Boolean(path)), ...(session.agent.grantedPaths ?? [])])];
+  }
+
+  /** Tells the agent which workspace repositories it can already write; the rest ask once on the first write. */
+  private repositoryAccessContext(session: AgentSession) {
+    const writable = new Set(session.agent.directTask?.projectIds ?? []);
+    return {
+      orchestra_repository_access: {
+        kind: "untrusted", name: "orchestra_repository_access",
+        value: JSON.stringify({
+          instruction: "You can read all of these repositories. Write freely to the writable ones; the first write to another asks the user once.",
+          repositories: this.repositories.map(({ id, path }) => ({ id, path, writable: writable.has(id) })),
+          otherWritableFolders: session.agent.grantedPaths ?? [],
+        }),
+      },
+    };
   }
 
   private pendingQuestionContext(session: AgentSession, answer: WorkspaceMessage) {
@@ -1486,6 +1519,8 @@ export class WorkspaceRuntime {
       this.scheduleDemo(session, run);
       return;
     }
+    await this.refreshRepositories();
+    if (session.run !== run) return;
     await this.watchGitActivity(session);
     if (session.run !== run) return;
     const neighbours = this.concurrentTasks(session);
@@ -1504,7 +1539,7 @@ export class WorkspaceRuntime {
         ...turnModelParams(session.agent.modelSettings),
         ...this.directTaskTurnScope(session),
         input: turnInput,
-        additionalContext: { ...this.pendingQuestionContext(session, next), ...this.concurrencyContext(neighbours) },
+        additionalContext: { ...this.repositoryAccessContext(session), ...this.pendingQuestionContext(session, next), ...this.concurrencyContext(neighbours) },
       });
       session.freshThread = false;
       next.turnId ??= turn.id;
@@ -1793,7 +1828,7 @@ export class WorkspaceRuntime {
 
   private onEvent({ method, params }: Event) {
     if (method === "skills/changed") {
-      for (const catalog of this.skillCatalogs.values()) catalog.invalidate();
+      this.skillList?.invalidate();
       return;
     }
     const session = params.threadId ? this.threadSessions.get(params.threadId) : undefined;
@@ -2009,12 +2044,19 @@ export class WorkspaceRuntime {
       }
       return;
     }
+    // A write the task was already allowed, asked again only because the running turn started before the grant.
+    if (offer.responses.approve && this.alreadyWritable(session, offer.view)) {
+      this.server!.reply(id, offer.responses.approve);
+      return;
+    }
     const choices = (["approve", "approveForSession", "decline"] as const).filter((choice) => offer.responses[choice]);
     const context = approvalContext(child ?? session, child ? undefined : run.message);
-    const grantPaths = choices.includes("approveForSession") ? this.grantFolders(session, offer.view) : [];
+    const grant = choices.includes("approveForSession") ? this.grantFolders(session, offer.view) : { folders: [], repositories: [] };
     const request: WorkspaceMessage = {
       ...message("system", offer.view.summary ?? approvalSummary(offer.view.kind!), "action"),
-      commandApproval: { status: "pending", ...offer.view, ...(context ? { context } : {}), ...(grantPaths.length ? { grantPaths } : {}), choices },
+      commandApproval: { status: "pending", ...offer.view, ...(context ? { context } : {}),
+        ...(grant.folders.length ? { grantPaths: grant.folders } : {}),
+        ...(grant.repositories.length ? { grantRepositories: grant.repositories } : {}), choices },
     };
     (run.commandApprovals ??= new Map()).set(id, { message: request, responses: offer.responses });
     session.agent.messages.push(request);
@@ -2025,7 +2067,7 @@ export class WorkspaceRuntime {
     this.publish(false);
   }
 
-  private resolveCommandApproval(session: AgentSession, requestId: string, decision: ApprovalChoice) {
+  private async resolveCommandApproval(session: AgentSession, requestId: string, decision: ApprovalChoice) {
     if (this.demo) {
       const approval = session.agent.messages.find(({ id }) => id === requestId)?.commandApproval;
       if (approval?.status !== "pending" || !approval.choices?.includes(decision)) throw new Error("This approval is no longer pending.");
@@ -2039,21 +2081,69 @@ export class WorkspaceRuntime {
     if (!run || !pending || pending[1].message.commandApproval?.status !== "pending") {
       throw new Error("This approval is no longer pending.");
     }
-    const [id, { message: request, responses }] = pending;
-    const chosen = responses[decision];
+    const [id, entry] = pending;
+    const { message: request, responses } = entry;
+    let chosen = responses[decision];
     if (!chosen) throw new Error(`${this.engineName} did not offer that choice for this request.`);
+    if (entry.resolving) throw new Error("This approval is already being applied.");
     const approval = request.commandApproval!;
     const granting = decision !== "decline";
+    const task = session.agent.directTask!;
+    // A repository allowed for the task is tracked from before its first write: its branches, worktrees and a
+    // snapshot of its checkout, so the changes view and Git notes include that write.
+    const repositories = decision === "approveForSession"
+      ? (approval.grantRepositories ?? []).filter((repository) => !task.projectIds.includes(repository) && this.repositoryPath(repository)) : [];
+    // Read into a staged watch; it joins the task only once the grant is saved, so a dropped grant leaves no baseline.
+    const staged: GitWatch = { refs: new Map(), worktrees: new Map() };
+    const stagedBases: { projectId: string; base: string }[] = [];
+    const discardStaged = () => {
+      for (const { projectId } of stagedBases) {
+        const path = this.repositoryPath(projectId);
+        if (path) void deleteRef(path, taskStartRef(session.agent.id));
+      }
+    };
+    if (repositories.length) {
+      entry.resolving = true;
+      try {
+        await Promise.all(repositories.map((repository) => this.watchRepository(session, staged, repository, stagedBases)));
+      } finally {
+        entry.resolving = false;
+      }
+      if (session.run !== run || run.interrupting || run.commandApprovals?.get(id) !== entry || approval.status !== "pending") {
+        discardStaged();
+        throw new Error("This approval is no longer pending.");
+      }
+    }
+    const previousBases = session.agent.checkoutBases;
     // Allowing a request for the task also lets later turns write its folders without asking again.
     const previousGrants = session.agent.grantedPaths;
-    // Only the folders the card showed are granted.
-    const folders = decision === "approveForSession" ? (approval.grantPaths ?? []).filter((path) => !previousGrants?.includes(path)) : [];
+    const previousRepositories = task.projectIds;
+    const repositoryFolders = new Set(repositories.flatMap((repository) =>
+      [this.repositoryPath(repository), this.repositories.find(({ id: known }) => known === repository)?.gitDirectory]));
+    // Only the folders the card showed are granted; a repository's own folders are granted through the repository.
+    const listed = decision === "approveForSession" ? (approval.grantPaths ?? []).filter((path) => !previousGrants?.includes(path)) : [];
+    const folders = listed.filter((path) => !repositoryFolders.has(path));
     if (folders.length) session.agent.grantedPaths = [...(previousGrants ?? []), ...folders];
+    if (repositories.length) {
+      task.projectIds = [...previousRepositories, ...repositories];
+      if (stagedBases.length) session.agent.checkoutBases = [...(previousBases ?? []), ...stagedBases];
+    }
     // Save a consumed request before handing it off, without claiming delivery.
     approval.status = "unconfirmed";
     const saved = this.persist();
-    if (!saved) session.agent.grantedPaths = previousGrants;
+    if (!saved) {
+      session.agent.grantedPaths = previousGrants;
+      task.projectIds = previousRepositories;
+      session.agent.checkoutBases = previousBases;
+      discardStaged();
+    } else if (repositories.length) {
+      const watch = session.gitWatch ??= { refs: new Map(), worktrees: new Map() };
+      for (const [key, value] of staged.refs) watch.refs.set(key, value);
+      for (const [key, value] of staged.worktrees) watch.worktrees.set(key, value);
+    }
     const allowed = granting && saved && this.available && !this.storageFailed;
+    // The Claude engine lets the rest of the running turn write the granted folders too.
+    if (allowed && listed.length && this.engine === "claude") chosen = { ...chosen, writableRoots: listed };
     try {
       this.server!.reply(id, allowed || !granting ? chosen : responses.decline);
     } catch {
@@ -2069,26 +2159,46 @@ export class WorkspaceRuntime {
   }
 
   /**
-   * Folders "Allow for this task" would let later turns write: requested write paths, or the folders of edited files.
-   * A folder taken from a single file never widens to the home folder or the filesystem root. A command's working
-   * directory is not granted, since a command can be escalated for reasons other than writing there.
+   * What "Allow for this task" would let later turns write. A path in a workspace repository grants the whole
+   * repository and its Git directory, including the folder a command runs in. Elsewhere it grants requested write
+   * paths, or the folders of edited files; a folder taken from a single file never widens to the home folder or the
+   * filesystem root, and a command's working directory outside the repositories is not granted, since a command can
+   * be escalated for reasons other than writing there.
    */
   private grantFolders(session: AgentSession, view: Omit<PermissionApproval, "status">) {
     const writable = this.directTaskWriteRoots(session);
-    const contains = (root: string, path: string) => {
-      const offset = relative(root, path);
-      return offset === "" || (offset !== ".." && !offset.startsWith(".." + sep) && !isAbsolute(offset));
-    };
-    const tooBroad = (folder: string) => folder === dirname(folder) || contains(folder, homedir());
-    const candidates = [
-      ...(view.writePaths ?? []),
-      ...(view.files ?? []).map((file) => dirname(file)).filter((folder) => !tooBroad(folder)),
-    ];
+    const granted = session.agent.directTask?.projectIds ?? [];
+    const tooBroad = (folder: string) => folder === dirname(folder) || insideFolder(folder, homedir());
+    const repositories: WorkspaceRepository[] = [];
     const folders: string[] = [];
-    for (const path of candidates) {
-      if (isAbsolute(path) && !writable.some((root) => contains(root, path)) && !folders.includes(path)) folders.push(path);
+    const candidates = [
+      ...(view.writePaths ?? []).map((path) => ({ path, folder: true })),
+      ...(view.files ?? []).map((file) => ({ path: dirname(file), folder: !tooBroad(dirname(file)) })),
+      // A request for network access is about a host, not the folder the command runs in.
+      ...(view.kind === "command" && view.cwd && !view.network ? [{ path: view.cwd, folder: false }] : []),
+    ];
+    for (const { path, folder } of candidates) {
+      if (!isAbsolute(path)) continue;
+      const repository = repositoryContaining(this.repositories, path);
+      if (repository) {
+        if (tooBroad(repository.path)) continue;
+        if (!granted.includes(repository.id) && !repositories.includes(repository)) repositories.push(repository);
+      } else if (folder && !writable.some((root) => insideFolder(root, path)) && !folders.includes(path)) folders.push(path);
     }
-    return folders;
+    const repositoryFolders = repositories.flatMap(({ path, gitDirectory }) =>
+      [path, ...(gitDirectory && !insideFolder(path, gitDirectory) ? [gitDirectory] : [])])
+      .filter((path) => !writable.some((root) => insideFolder(root, path)));
+    return { folders: [...new Set([...repositoryFolders, ...folders])], repositories: repositories.map(({ id }) => id) };
+  }
+
+  /** A file change or write permission that stays inside folders the task may already write. */
+  private alreadyWritable(session: AgentSession, view: Omit<PermissionApproval, "status">) {
+    if (view.kind === "command" || view.network || view.readPaths?.length) return false;
+    const paths = [...(view.files ?? []), ...(view.writePaths ?? [])];
+    const writable = this.directTaskWriteRoots(session).map((root) => realLocation(root));
+    // Both the path as given and where it leads must stay inside, so a link out of a repository still asks.
+    return paths.length > 0 && paths.every((path) => isAbsolute(path) &&
+      [path, realLocation(path)].every((location) => writable.some((root) => insideFolder(root, location))));
   }
 
   /** Other tasks running a turn in a repository this task works in. */
@@ -2112,27 +2222,31 @@ export class WorkspaceRuntime {
   }
 
   /**
-   * Reads the repositories at turn start: branch tips and worktrees to compare against later, each repository's
-   * Git directory for the sandbox, and on the task's first turn a snapshot of the local checkout to diff against.
+   * Reads the writable repositories at turn start: branch tips and worktrees to compare against later, and the first
+   * time a repository becomes writable, a snapshot of its local checkout to diff against.
    */
   private async watchGitActivity(session: AgentSession) {
     // A previous turn's last reading must not see this turn's changes as its own.
     await session.gitChain;
     const watch: GitWatch = { refs: new Map(), worktrees: new Map() };
-    const { agent } = session;
-    await Promise.all((agent.directTask?.projectIds ?? []).map(async (projectId) => {
-      const repository = this.projectById(projectId).path;
-      if (!this.gitDirectories.has(repository)) this.gitDirectories.set(repository, await gitCommonDirectory(repository));
-      const [refs, worktrees] = await Promise.all([readRefState(repository), listWorktrees(repository)]);
-      if (refs) watch.refs.set(projectId, refs);
-      if (worktrees) watch.worktrees.set(projectId, new Set(worktrees.filter(({ main }) => !main).map(({ path }) => path)));
-      if (agent.checkoutBases?.some((entry) => entry.projectId === projectId)) return;
-      const base = await snapshotCheckout(repository, taskStartRef(agent.id));
-      if (base && !agent.checkoutBases?.some((entry) => entry.projectId === projectId)) {
-        agent.checkoutBases = [...(agent.checkoutBases ?? []), { projectId, base }];
-      }
-    }));
+    await Promise.all((session.agent.directTask?.projectIds ?? []).map((projectId) => this.watchRepository(session, watch, projectId)));
     session.gitWatch = watch;
+  }
+
+  /** Reads one writable repository into the watch; a first snapshot goes to `bases` when given, else to the task. */
+  private async watchRepository(session: AgentSession, watch: GitWatch, projectId: string, bases?: { projectId: string; base: string }[]) {
+    const { agent } = session;
+    const repository = this.repositoryPath(projectId);
+    if (!repository) return;
+    const [refs, worktrees] = await Promise.all([readRefState(repository), listWorktrees(repository)]);
+    if (refs) watch.refs.set(projectId, refs);
+    if (worktrees) watch.worktrees.set(projectId, new Set(worktrees.filter(({ main }) => !main).map(({ path }) => path)));
+    if (agent.checkoutBases?.some((entry) => entry.projectId === projectId)) return;
+    const base = await snapshotCheckout(repository, taskStartRef(agent.id));
+    if (base && bases) bases.push({ projectId, base });
+    else if (base && !agent.checkoutBases?.some((entry) => entry.projectId === projectId)) {
+      agent.checkoutBases = [...(agent.checkoutBases ?? []), { projectId, base }];
+    }
   }
 
   /** Reads the repositories shortly after a command finishes, once for a burst of commands. */
@@ -2166,7 +2280,8 @@ export class WorkspaceRuntime {
       other.agent.taskWorktrees?.some((entry) => entry.path === path));
     let changed = false;
     for (const projectId of new Set([...watch.refs.keys(), ...watch.worktrees.keys()])) {
-      const repository = this.projectById(projectId).path;
+      const repository = this.repositoryPath(projectId);
+      if (!repository) continue;
       const shared = this.concurrentTasks(session).length > 0;
       const [worktrees, after] = await Promise.all([listWorktrees(repository), readRefState(repository)]);
       const known = watch.worktrees.get(projectId);

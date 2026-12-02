@@ -38,7 +38,7 @@ export type DiffGroup = {
   notices?: string[];
   error?: string;
 };
-export type TaskDiff = { kind: "general" } | { kind: "repositories"; groups: DiffGroup[] };
+export type TaskDiff = { kind: "repositories"; groups: DiffGroup[] };
 
 export const diffLimits = {
   /** Patch bytes read per repository before the remaining files are reported as omitted. */
@@ -402,8 +402,7 @@ export function diffScheduler<T>(compute: (key: string) => Promise<T>, freshMs =
   };
 }
 
-export async function taskDiff(sources: DiffSource[] | "general"): Promise<TaskDiff> {
-  if (sources === "general") return { kind: "general" };
+export async function taskDiff(sources: DiffSource[]): Promise<TaskDiff> {
   const deadline = Date.now() + diffLimits.timeoutMs;
   const groups: DiffGroup[] = [];
   for (const source of sources) groups.push(await diffSource(source, deadline));

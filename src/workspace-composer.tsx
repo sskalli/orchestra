@@ -11,11 +11,11 @@ type SkillState = { status: "loading" | "ready" | "error"; skills: Skill[]; engi
 // The server caches lists and drops them when skill files change, so the browser only shares a request in flight.
 const skillRequests = new Map<string, Promise<SkillState>>();
 
-/** Project skills apply only to tasks with that repository, so lists are loaded per repository scope. */
+/** Skill lists are loaded once per scope and shared by the composers that ask at the same time. */
 function loadSkills(scope: string): Promise<SkillState> {
   const pending = skillRequests.get(scope);
   if (pending) return pending;
-  const promise = fetch(`/api/skills${scope ? `?projects=${encodeURIComponent(scope)}` : ""}`).then(async (response) => {
+  const promise = fetch("/api/skills").then(async (response) => {
     const body = await response.json().catch(() => ({})) as { engine?: string; skills?: Skill[]; error?: string };
     if (!response.ok || !Array.isArray(body.skills)) {
       return { status: "error" as const, skills: [], engine: body.engine, error: body.error ?? "Skills could not be loaded." };
@@ -52,16 +52,15 @@ const preferredMenuHeight = 260;
  * Adds list editing and "/" skill autocomplete to a textarea. Call `handleKey` first in the textarea's
  * key handler: when it returns true the key was consumed (or belongs to an IME) and must not send.
  */
-export function useComposerAssist({ textarea, anchor, value, projectIds, disabled }: {
+export function useComposerAssist({ textarea, anchor, value, disabled }: {
   textarea: RefObject<HTMLTextAreaElement | null>;
   /** The element the menu aligns with; it opens above it when there is room. */
   anchor: RefObject<HTMLElement | null>;
   value: string;
-  /** The task's repositories; project skills depend on them. */
-  projectIds: readonly string[];
   disabled?: boolean;
 }) {
-  const scope = projectIds.join(",");
+  // Every task reads the whole workspace, so one skill list serves all of them.
+  const scope = "";
   const listId = useId();
   const [caret, setCaret] = useState<number>();
   const [dismissedAt, setDismissedAt] = useState<number>();

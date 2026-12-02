@@ -42,8 +42,8 @@ test("a normal task message can answer only an earlier question in its own task 
 
   await start();
   assert.deepEqual(runtime.snapshot().agents, []);
-  const delegatedId = String(await runtime.command({ type: "createTask", name: "Release research", projectIds: [] }));
-  const soloId = String(await runtime.command({ type: "createTask", name: "Solo draft", projectIds: [] }));
+  const delegatedId = String(await runtime.command({ type: "createTask", name: "Release research" }));
+  const soloId = String(await runtime.command({ type: "createTask", name: "Solo draft" }));
   const send = (agentId: string, text: string) => runtime.command({ type: "send", agentId, text });
   const task = (id: string) => runtime.snapshot().agents.find((agent) => agent.id === id);
   const child = () => runtime.snapshot().agents.find(({ nativeChild, parentId }) => nativeChild && parentId === delegatedId);

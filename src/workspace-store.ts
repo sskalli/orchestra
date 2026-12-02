@@ -56,6 +56,8 @@ export function workspaceStore(project: string, directory?: string, modelProvide
     claudeJournalPath: path.replace(/\.json$/, ".claude.json"),
     /** Files dropped into a composer, each in its own folder. */
     attachmentsPath: path.replace(/\.tasks\.json$/, ".attachments"),
+    /** Each task's own working folder, outside the workspace, so it writes nothing there before the user allows it. */
+    taskFoldersPath: path.replace(/\.tasks\.json$/, ".task-folders"),
     previousUsagePath: previousPath.replace(/\.json$/, ".usage.json"),
     reserveProcess() {
       mkdirSync(directory, { recursive: true, mode: 0o700 });
