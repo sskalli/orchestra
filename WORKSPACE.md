@@ -9,6 +9,7 @@ orchestra codex  /path/to/git/project
 orchestra claude /path/to/git/project
 orchestra codex:ID --project app=/path/to/app --project api=/path/to/api
 orchestra demo
+orchestra claude /path/to/git/project --desktop
 ```
 
 `orchestra codex` uses a local Codex App Server and your ChatGPT sign-in. `orchestra claude` runs Claude Code sessions through the Claude Agent SDK with the sign-in from `claude auth login`, so usage counts against your Claude plan. Orchestra removes `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` from Claude sessions so they don't switch to API billing. Before starting, the launcher checks the sign-in and offers to run the login command. Worktrees require a Git repository with a commit. The demo is a simulated workspace.
@@ -16,6 +17,14 @@ orchestra demo
 Codex starts on port 4317 and Claude on 4327. If a port is taken, Orchestra uses the next free one and prints the address. Browser layout and drafts are kept per address, so a workspace that moves to another port starts with a default layout. The underlying server options still work: `npm run workspace -- --engine claude --live /path`, `--provider ID`, and `--project ID=/path`.
 
 All configured repos share one map and Inbox. Define each repository ID once. The workspace identity is based on resolved paths and IDs. Argument order does not affect it. A single-repository workspace keeps its identity if you change only its repository ID. Codex, each custom Codex provider, and Claude keep separate saved tasks for the same repositories.
+
+### Desktop app
+
+Add `--desktop` to any launch to open the workspace in the Orchestra desktop window instead of the browser. It runs the same local server, and `npm run desktop -- claude ~/dev/app` works without `npm link`. `orchestra --desktop` alone, or the installed app started from the OS menu, reopens the last desktop workspace. The first time, it asks for the engine and one or more folders. If the engine is signed out, the app names the login command to run in a terminal.
+
+Closing the window keeps Orchestra running in the system tray. **Show Orchestra** in the tray menu, or launching it again, brings the window back. **Quit** in the tray menu or Ctrl+Q stops the server. Only one desktop app runs at a time. Unseen alerts show as a badge count where the desktop supports it and as a yellow dot on the tray icon. A new alert sends a system notification while the window is not focused, and clicking it opens the task's chat. Links to other sites open in your browser.
+
+`npm run desktop:dist` builds a Linux AppImage and deb package in `release/`. The configuration also lists macOS (dmg) and Windows (nsis) targets. On Ubuntu 24.04 and later, Electron's sandbox helper needs root ownership when run from source; the launcher prints the command, or set `ORCHESTRA_DESKTOP_NO_SANDBOX=1`. The AppImage and the deb package handle this themselves.
 
 | Setting | Purpose |
 | --- | --- |

@@ -2,6 +2,8 @@
   "name": "orchestra",
   "productName": "Orchestra",
   "description": "Local workspace for Codex and Claude tasks",
+  "homepage": "https://github.com/sskalli/orchestra",
+  "desktopName": "orchestra-desktop.desktop",
   "private": true,
   "type": "module",
   "main": "src/desktop/main.mjs",
@@ -58,7 +60,8 @@
       "category": "Development",
       "icon": "src/desktop/icons/orchestra.png",
       "executableName": "orchestra-desktop",
-      "synopsis": "Local workspace for Codex and Claude tasks"
+      "synopsis": "Local workspace for Codex and Claude tasks",
+      "syncDesktopName": true
     },
     "deb": {
       "maintainer": "Orchestra"
