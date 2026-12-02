@@ -1,7 +1,10 @@
 {
   "name": "orchestra",
+  "productName": "Orchestra",
+  "description": "Local workspace for Codex and Claude tasks",
   "private": true,
   "type": "module",
+  "main": "src/desktop/main.mjs",
   "engines": {
     "node": ">=22.18.0"
   },
@@ -12,7 +15,10 @@
     "build": "node src/build-workspace.mjs",
     "workspace": "npm run --silent build && node src/workspace-server.ts",
     "test": "node --test tests/*.test.ts",
-    "orchestra": "node src/orchestra-cli.mjs"
+    "orchestra": "node src/orchestra-cli.mjs",
+    "desktop": "node src/orchestra-cli.mjs --desktop",
+    "desktop:icons": "electron src/desktop/render-icons.mjs",
+    "desktop:dist": "npm run --silent build && electron-builder --linux"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "0.3.322",
@@ -30,5 +36,41 @@
     "electron-builder": "^26.18.0",
     "esbuild": "0.21.5"
   },
-  "version": "0.1.1"
+  "version": "0.1.1",
+  "build": {
+    "appId": "dev.orchestra.desktop",
+    "productName": "Orchestra",
+    "directories": {
+      "output": "release"
+    },
+    "asar": false,
+    "files": [
+      "package.json",
+      "src/**/*",
+      "dist/**/*",
+      "!dist/assets/.build-files.json"
+    ],
+    "linux": {
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "category": "Development",
+      "icon": "src/desktop/icons/orchestra.png",
+      "executableName": "orchestra-desktop",
+      "synopsis": "Local workspace for Codex and Claude tasks"
+    },
+    "deb": {
+      "maintainer": "Orchestra"
+    },
+    "mac": {
+      "target": "dmg",
+      "category": "public.app-category.developer-tools",
+      "icon": "src/desktop/icons/orchestra.png"
+    },
+    "win": {
+      "target": "nsis",
+      "icon": "src/desktop/icons/orchestra.png"
+    }
+  }
 }

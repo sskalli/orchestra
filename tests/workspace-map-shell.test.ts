@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { documentTitle } from "../src/workspace-status.ts";
-import { unreadInbox } from "../src/workspace-flight-log.ts";
+import { latestUnseenAlert, unreadInbox } from "../src/workspace-flight-log.ts";
 import type { InboxEvent } from "../src/workspace-inbox.tsx";
 import { nodePositions, workspacePreferences } from "../src/workspace-preferences.ts";
 
@@ -19,6 +19,10 @@ test("tab title and Inbox count only notifications not yet seen in the Inbox or 
   assert.deepEqual(unreadInbox(log, 5, {}, rootOf), { unread: false, alerts: 0 }, "opening the Inbox marks everything seen");
   assert.deepEqual(unreadInbox(log, 0, { root1: 5 }, rootOf), { unread: true, alerts: 1 }, "opening a task's chat acknowledges its failure");
   assert.deepEqual(unreadInbox(log, 4, {}, rootOf), { unread: true, alerts: 1 }, "only newer notifications are unseen");
+  assert.deepEqual(latestUnseenAlert(log, 0, {}, rootOf),
+    { id: "5", agentId: "child1", messageId: undefined, title: "child1", body: "error" }, "the desktop app notifies the newest alert");
+  assert.equal(latestUnseenAlert(log, 0, { root1: 5 }, rootOf)?.agentId, "root2", "an acknowledged alert is not notified");
+  assert.equal(latestUnseenAlert(log, 5, {}, rootOf), undefined);
 });
 
 test("node positions are validated, filtered by known ids, and stored per workspace", () => {

@@ -31,3 +31,6 @@ coverage/
 /.vscode
 /.mcp.json
 /.claude/
+
+# Desktop packages from electron-builder
+release/

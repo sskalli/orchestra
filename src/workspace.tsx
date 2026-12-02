@@ -9,7 +9,7 @@ import { restoredDraft } from "./workspace-chat-recovery.ts";
 import { WorkspaceInbox } from "./workspace-inbox.tsx";
 import type { InboxEvent } from "./workspace-inbox.tsx";
 import { watchEventStream } from "./workspace-event-stream.ts";
-import { clearFlightLog, recordFlightLog, unreadInbox } from "./workspace-flight-log.ts";
+import { clearFlightLog, latestUnseenAlert, recordFlightLog, unreadInbox } from "./workspace-flight-log.ts";
 import { nodePositions, workspacePreferences } from "./workspace-preferences.ts";
 import { useDockResizing } from "./use-dock-resizing.tsx";
 import { TaskLifecycleDialog } from "./workspace-task-dialogs.tsx";
@@ -21,6 +21,18 @@ import { createTask, send } from "./workspace-commands.ts";
 import { filterAgentsByProject, isProjectChecked, normalizeProjectFilter, projectFilterLabel, toggleProject, workspaceFilter } from "./workspace-project-filter.ts";
 import type { ProjectFilter } from "./workspace-project-filter.ts";
 import "./workspace.css";
+
+type DesktopAlert = NonNullable<ReturnType<typeof latestUnseenAlert>>;
+
+declare global {
+  interface Window {
+    /** Present only in the Orchestra desktop app. */
+    orchestraDesktop?: {
+      setAttention(count: number, latest?: DesktopAlert): void;
+      onOpenAgent(callback: (agentId: string, messageId?: string) => void): () => void;
+    };
+  }
+}
 
 type Snapshot = ReturnType<WorkspaceRuntime["snapshot"]>;
 type UsageTotals = NonNullable<Snapshot["usage"]>["total"];
@@ -396,6 +408,14 @@ function WorkspaceView({ snapshot, connected, mode, signals }: { snapshot: Snaps
     const link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
     if (link && link.getAttribute("href") !== icon) link.setAttribute("href", icon);
   }, [icon]);
+  // The desktop app mirrors unseen alerts in its badge and tray, and notifies new ones.
+  const latestAlert = latestUnseenAlert(flightLog, inboxReadSequence, inboxAcknowledged, rootOf);
+  const latestAlertKey = JSON.stringify(latestAlert ?? null);
+  useEffect(() => {
+    window.orchestraDesktop?.setAttention(unseen.alerts, JSON.parse(latestAlertKey) ?? undefined);
+  }, [unseen.alerts, latestAlertKey]);
+  // select only sets state, so the first render's copy stays valid.
+  useEffect(() => window.orchestraDesktop?.onOpenAgent((agentId, messageId) => select(agentId, messageId)), []);
   // A chat left open in a background tab has not been seen, so it acknowledges nothing until the page is shown.
   const pageVisible = usePageVisible();
   const selectedRoot = chatOpen && selectedId && pageVisible ? rootOf(selectedId) : undefined;
