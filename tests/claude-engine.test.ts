@@ -85,7 +85,7 @@ test("Claude turns stream replies, report usage, and resume the same Claude sess
   ]);
   assert.equal(runtime.snapshot().provider.name, "claude");
   assert.equal(runtime.snapshot().provider.state, "ready");
-  const agentId = String(await runtime.command({ type: "createTask", name: "Chat", projectIds: [] }));
+  const agentId = String(await runtime.command({ type: "createTask", name: "Chat" }));
   await runtime.command({ type: "send", agentId, text: "Hello" });
   await until(() => agent(agentId).status === "done", "the first turn");
   assert.deepEqual(agent(agentId).messages.filter(({ role }) => role === "assistant").map(({ text }) => text), ["Hi there"]);
@@ -117,7 +117,7 @@ test("editing a sent message resumes Claude at the session entry before its prom
   const { runtime, fake, agent } = await claudeWorkspace(t,
     [answer("One"), answer("Two"), answer("Two again"), answer("After"), answer("Fresh")],
     { sessionMessages: async () => session });
-  const agentId = String(await runtime.command({ type: "createTask", name: "Edits", projectIds: [] }));
+  const agentId = String(await runtime.command({ type: "createTask", name: "Edits" }));
   const done = (count: number) => until(() => agent(agentId).status === "done" && fake.turns.length === count &&
     agent(agentId).messages.filter(({ role }) => role === "assistant").length, `turn ${count}`);
   await runtime.command({ type: "send", agentId, text: "First" });
@@ -168,19 +168,19 @@ test("Claude permission prompts become approval cards and return the user's deci
       assert.deepEqual(edits.matcher.split("|").sort(), ["Edit", "MultiEdit", "NotebookEdit", "Write"]);
       const hook = await edits.hooks[0]({}, "tool-1", { signal });
       assert.equal(hook.hookSpecificOutput.permissionDecision, "ask");
-      assert.equal(io.options.sandbox.autoAllowBashIfSandboxed, false, "a general chat asks before commands");
-      assert.equal(io.options.sandbox.filesystem, undefined, "a general chat gets no extra writable folders");
+      assert.equal(io.options.sandbox.autoAllowBashIfSandboxed, false, "a task that may write nowhere asks before commands");
+      assert.equal(io.options.sandbox.filesystem, undefined, "a task that may write nowhere gets no extra writable folders");
       yield { type: "system", subtype: "task_notification", task_id: "agent-1", tool_use_id: "tool-9", status: "completed", summary: "Done" };
       yield result([first.uuid]);
     },
   ]);
-  const agentId = String(await runtime.command({ type: "createTask", name: "Tests", projectIds: [] }));
+  const agentId = String(await runtime.command({ type: "createTask", name: "Tests" }));
   await runtime.command({ type: "send", agentId, text: "Run the tests" });
   const approvals = () => agent(agentId).messages.filter(({ commandApproval }) => commandApproval?.status === "pending");
   const command = await until(() => approvals()[0], "the command approval");
   assert.equal(command.text, "Permission requested to run a command.", "a sandboxed command is not called an escape from the sandbox");
   assert.equal(command.commandApproval?.command, "npm test");
-  assert.match(command.commandApproval?.reason ?? "", /^This chat has no write access/);
+  assert.match(command.commandApproval?.reason ?? "", /^This task can't write to the workspace yet/);
   assert.match(command.commandApproval?.reason ?? "", /describes it as “Run the tests”/);
   assert.deepEqual(command.commandApproval?.choices, ["approve", "approveForSession", "decline"]);
   await runtime.command({ type: "resolveCommandApproval", agentId, requestId: command.id, decision: "approveForSession" });
@@ -188,7 +188,8 @@ test("Claude permission prompts become approval cards and return the user's deci
   assert.equal(file.commandApproval?.kind, "fileChange");
   assert.deepEqual(file.commandApproval?.files, ["/elsewhere/notes.md"]);
   assert.match(file.commandApproval?.reason ?? "", /outside this task's folders/);
-  assert.deepEqual(file.commandApproval?.choices, ["approve", "decline"]);
+  assert.deepEqual(file.commandApproval?.choices, ["approve", "approveForSession", "decline"]);
+  assert.deepEqual(file.commandApproval?.grantPaths, ["/elsewhere"], "a folder outside the workspace can be allowed for the task");
   await runtime.command({ type: "resolveCommandApproval", agentId, requestId: file.id, decision: "decline" });
   // A background agent's request reaches the task's card instead of being refused outright.
   const forwarded = await until(() => approvals()[0], "the subagent's approval");
@@ -227,7 +228,9 @@ test("a repository task runs sandboxed commands without asking and explains what
       yield result([first.uuid]);
     },
   ], {}, true);
-  const agentId = String(await runtime.command({ type: "createTask", name: "Repo work", projectIds: ["app"] }));
+  const agentId = String(await runtime.command({ type: "createTask", name: "Repo work" }));
+  // The user already allowed this task to write the repository.
+  (runtime as any).sessions.get(agentId).agent.directTask.projectIds = ["app"];
   await runtime.command({ type: "send", agentId, text: "Do the work" });
   const approvals = () => agent(agentId).messages.filter(({ commandApproval }) => commandApproval?.status === "pending");
   const outside = await until(() => approvals()[0], "the unsandboxed command");
@@ -251,6 +254,59 @@ test("a repository task runs sandboxed commands without asking and explains what
   assert.equal(agent(agentId).messages.filter(({ commandApproval }) => commandApproval).length, 2);
 });
 
+test("the first write to a Claude task's repository asks once, then the task writes it freely", async (t) => {
+  const decisions: any[] = [];
+  const turns: any[] = [];
+  let root = "";
+  const { runtime, agent, root: workspace } = await claudeWorkspace(t, [
+    async function* (io) {
+      const first = await io.nextUser();
+      turns.push(io.options);
+      const signal = new AbortController().signal;
+      assert.ok(io.options.additionalDirectories.includes(root), "every workspace folder is readable");
+      assert.notEqual(io.options.cwd, root, "the task runs in its own folder");
+      assert.equal(io.options.permissionMode, "default");
+      decisions.push(await io.options.canUseTool("Edit", { file_path: join(root, "src", "app.ts"), old_string: "a", new_string: "b" },
+        { signal, toolUseID: "e1" }));
+      // The rest of the turn writes the repository and runs sandboxed commands without asking.
+      decisions.push(await io.options.canUseTool("Write", { file_path: join(root, "docs", "notes.md"), content: "x" }, { signal, toolUseID: "e2" }));
+      decisions.push(await io.options.canUseTool("Bash", { command: "git switch -c feature" }, { signal, toolUseID: "b1" }));
+      yield result([first.uuid]);
+    },
+    async function* (io) {
+      const next = await io.nextUser();
+      turns.push(io.options);
+      yield result([next.uuid]);
+    },
+  ], {}, true);
+  root = workspace;
+  execFileSync("git", ["-C", root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
+    "commit", "-q", "--allow-empty", "-m", "Baseline"]);
+  const agentId = String(await runtime.command({ type: "createTask", name: "First write" }));
+  await runtime.command({ type: "send", agentId, text: "Fix the bug" });
+  const pending = () => agent(agentId).messages.filter(({ commandApproval }) => commandApproval?.status === "pending");
+  const card = await until(() => pending()[0], "the first write");
+  assert.equal(card.commandApproval?.kind, "fileChange");
+  assert.deepEqual(card.commandApproval?.grantPaths, [root], "Allow for this task grants the whole repository");
+  await runtime.command({ type: "resolveCommandApproval", agentId, requestId: card.id, decision: "approveForSession" });
+  await until(() => agent(agentId).status === "done", "the first turn");
+  assert.deepEqual(decisions.map(({ behavior }) => behavior), ["allow", "allow", "allow"]);
+  assert.deepEqual(decisions[0].updatedPermissions, [
+    { type: "addRules", rules: [{ toolName: "Edit", ruleContent: `/${root}/**` }], behavior: "allow", destination: "session" },
+    { type: "addDirectories", directories: [root], destination: "session" },
+  ], "Claude Code lets its file tools and sandboxed commands write the repository for the rest of the session");
+  assert.equal(agent(agentId).messages.filter(({ commandApproval }) => commandApproval).length, 1, "only the first write asked");
+  assert.deepEqual(agent(agentId).directTask?.projectIds, ["app"]);
+  assert.equal(agent(agentId).checkoutBases?.length, 1, "the repository was snapshotted before its first write");
+
+  await runtime.command({ type: "send", agentId, text: "Continue" });
+  await until(() => turns.length === 2 && agent(agentId).status === "done", "the second turn");
+  assert.equal(turns[1].permissionMode, "acceptEdits", "later turns start with the repository writable");
+  assert.equal(turns[1].sandbox.autoAllowBashIfSandboxed, true);
+  assert.ok(turns[1].sandbox.network.allowedDomains.includes("git.example.org"), "the granted repository's remote is reachable");
+  assert.equal(turns[1].cwd, turns[0].cwd, "the working folder stays the same, so the Claude session resumes");
+});
+
 test("Claude subagents appear as native children and workspace tools reach the task", async (t) => {
   let server!: () => ClaudeAppServer;
   let toolText = "";
@@ -270,7 +326,7 @@ test("Claude subagents appear as native children and workspace tools reach the t
   ]);
   server = workspace.server;
   const { runtime, agent } = workspace;
-  const agentId = String(await runtime.command({ type: "createTask", name: "Explore", projectIds: [] }));
+  const agentId = String(await runtime.command({ type: "createTask", name: "Explore" }));
   await runtime.command({ type: "send", agentId, text: "Who calls this?" });
   await until(() => agent(agentId).status !== "working" && agent(agentId).messages.some(({ productQuestion }) => productQuestion), "the turn");
   const child = runtime.snapshot().agents.find(({ parentId }) => parentId === agentId)!;
@@ -296,7 +352,7 @@ test("steering keeps the turn open until Claude answers every message sent to it
       yield result([steer.uuid]);
     },
   ]);
-  const agentId = String(await runtime.command({ type: "createTask", name: "Steer", projectIds: [] }));
+  const agentId = String(await runtime.command({ type: "createTask", name: "Steer" }));
   await runtime.command({ type: "send", agentId, text: "Start" });
   await until(() => agent(agentId).canSteer, "a steerable turn");
   await runtime.command({ type: "steer", agentId, text: "Also check the docs" });
@@ -346,7 +402,7 @@ test("background subagents keep the turn open so the task can ask and hear answe
   ]);
   server = workspace.server;
   const { runtime, agent } = workspace;
-  const agentId = String(await runtime.command({ type: "createTask", name: "Backlog", projectIds: [] }));
+  const agentId = String(await runtime.command({ type: "createTask", name: "Backlog" }));
   await runtime.command({ type: "send", agentId, text: "Implement the backlog" });
   await until(() => agent(agentId).awaitingSubagents === 1, "the turn to wait for its subagent");
   assert.equal(agent(agentId).status, "working");
@@ -387,7 +443,7 @@ test("a task left idle after its last background subagent is prompted to continu
       yield result([wake.uuid]);
     },
   ], { wakeDelayMs: 20 });
-  const agentId = String(await runtime.command({ type: "createTask", name: "Review", projectIds: [] }));
+  const agentId = String(await runtime.command({ type: "createTask", name: "Review" }));
   await runtime.command({ type: "send", agentId, text: "Review it" });
   await until(() => agent(agentId).status === "done", "the turn");
   assert.deepEqual(agent(agentId).messages.filter(({ role }) => role === "assistant").map(({ text }) => text),
@@ -405,7 +461,7 @@ test("Claude reporting idle with no background subagents left ends a waiting tur
       await new Promise(() => {});
     },
   ], { wakeDelayMs: 60_000 });
-  const agentId = String(await runtime.command({ type: "createTask", name: "Idle", projectIds: [] }));
+  const agentId = String(await runtime.command({ type: "createTask", name: "Idle" }));
   await runtime.command({ type: "send", agentId, text: "Go" });
   await until(() => agent(agentId).status === "done", "the turn");
 });
@@ -420,7 +476,7 @@ test("stopping a turn that waits for background subagents stops them too", async
       while (await io.nextUser()) { /* drain */ }
     },
   ]);
-  const agentId = String(await runtime.command({ type: "createTask", name: "Stop waiting", projectIds: [] }));
+  const agentId = String(await runtime.command({ type: "createTask", name: "Stop waiting" }));
   await runtime.command({ type: "send", agentId, text: "Go" });
   await until(() => agent(agentId).awaitingSubagents === 1, "the waiting turn");
   await runtime.command({ type: "cancel", agentId });
@@ -458,7 +514,7 @@ test("stopping a Claude turn ends it at the next result, even with unanswered st
       yield { type: "result", subtype: "error_during_execution", is_error: true, usage: {}, user_message_uuids: [first.uuid], errors: [] };
     },
   ]);
-  const agentId = String(await runtime.command({ type: "createTask", name: "Stop", projectIds: [] }));
+  const agentId = String(await runtime.command({ type: "createTask", name: "Stop" }));
   await runtime.command({ type: "send", agentId, text: "Start" });
   await until(() => agent(agentId).canSteer, "a steerable turn");
   await runtime.command({ type: "steer", agentId, text: "Then do more" });
@@ -487,7 +543,7 @@ test("Claude lists its models for the picker and applies a task's model and effo
       yield result([next.uuid]);
     },
   ]);
-  const agentId = String(await runtime.command({ type: "createTask", name: "Chat", projectIds: [], effort: "low" }));
+  const agentId = String(await runtime.command({ type: "createTask", name: "Chat", effort: "low" }));
   await runtime.command({ type: "send", agentId, text: "Hello" });
   await until(() => agent(agentId).status === "done", "the first turn");
   assert.equal(fake.turns[0].options.model, undefined);

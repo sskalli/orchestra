@@ -12,26 +12,24 @@ import "./workspace-new-session.css";
 type NewSessionComposerProps = {
   open: boolean;
   blocked: boolean;
-  projects: readonly { id: string }[];
   onCancel: () => void;
-  onCreate: (name: string, projectIds: string[], choice: ModelChange) => Promise<string>;
+  onCreate: (name: string, choice: ModelChange) => Promise<string>;
   onSend: (agentId: string, text: string) => Promise<void>;
   onStarted: (agentId: string) => void;
 };
 
 const startShortcut = `${/Mac|iPhone|iPad/.test(globalThis.navigator?.platform ?? "") ? "⌘" : "Ctrl"}+Enter`;
 
-export function NewSessionComposer({ open, blocked, projects, onCancel, onCreate, onSend, onStarted }: NewSessionComposerProps) {
+export function NewSessionComposer({ open, blocked, onCancel, onCreate, onSend, onStarted }: NewSessionComposerProps) {
   const prompt = useRef<HTMLTextAreaElement>(null);
   const [text, setText] = useState("");
   const [name, setName] = useState("");
-  const [projectIds, setProjectIds] = useState<string[]>([]);
   const [modelChoice, setModelChoice] = useState<ModelChange>({});
   const [createdId, setCreatedId] = useState<string>();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const [unknownOutcome, setUnknownOutcome] = useState(false);
-  const assist = useComposerAssist({ textarea: prompt, anchor: prompt, value: text, projectIds, disabled: pending || !open });
+  const assist = useComposerAssist({ textarea: prompt, anchor: prompt, value: text, disabled: pending || !open });
   const drop = useFileDrop({ disabled: pending || !open, onError: setError, scope: "new-session" });
 
   useEffect(() => {
@@ -41,7 +39,6 @@ export function NewSessionComposer({ open, blocked, projects, onCancel, onCreate
   function reset() {
     setText("");
     setName("");
-    setProjectIds([]);
     setModelChoice({});
     setCreatedId(undefined);
     setError("");
@@ -71,7 +68,7 @@ export function NewSessionComposer({ open, blocked, projects, onCancel, onCreate
       let agentId = createdId;
       if (!agentId) {
         const title = name.trim() || (typed || drop.files[0].name).split("\n", 1)[0].slice(0, 60).trimEnd();
-        agentId = await onCreate(title, projectIds, modelChoice);
+        agentId = await onCreate(title, modelChoice);
         setCreatedId(agentId);
       }
       await onSend(agentId, firstMessage);
@@ -133,17 +130,6 @@ export function NewSessionComposer({ open, blocked, projects, onCancel, onCreate
           settings={chooseModelSettings({ source: "provider-default" }, modelChoice)}
           onChange={(change) => setModelChoice((current) => ({ ...current, ...change }))} />
       </div>
-      {projects.length > 0 && <fieldset disabled={pending || Boolean(createdId)}>
-        <legend>Repositories</legend>
-        <p>{projectIds.length ? `Selected: ${projectIds.join(", ")}` : "General chat · no repository access"}</p>
-        {projects.map(({ id }) => <label key={id}>
-          <input type="checkbox" checked={projectIds.includes(id)} onChange={(event) => {
-            const { checked } = event.target;
-            setProjectIds((current) => checked ? [...current, id] : current.filter((selected) => selected !== id));
-          }} />
-          {id}
-        </label>)}
-      </fieldset>}
       {createdId && error && !unknownOutcome && <p>Your session is open. Retry to send the message to that session.</p>}
       {error && <p className="new-session-error" role="alert">{error}</p>}
       <footer>

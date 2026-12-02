@@ -75,7 +75,7 @@ async function setup(t: TestContext) {
     rmSync(project, { recursive: true, force: true });
   });
   await runtime.start();
-  const agentId = String(await runtime.command({ type: "createTask", name: "Edit", projectIds: [] }));
+  const agentId = String(await runtime.command({ type: "createTask", name: "Edit" }));
   const task = () => runtime.snapshot().agents.find(({ id }) => id === agentId)!;
   const settled = () => waitFor(() => task().status !== "working" && !task().canCancel && !task().queueDepth);
   const send = async (text: string) => {

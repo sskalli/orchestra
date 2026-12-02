@@ -491,7 +491,7 @@ export function DiffPanel({ agent, open, layout, tab, onTab, resizing, resizeHan
       <p>Could not load changes. {state.message}</p>
       <button type="button" className="sw-diff-button" onClick={() => void load(false)}>Retry</button>
     </div>;
-  } else if (diff?.kind === "general") body = <p className="sw-diff-empty">General chat — no repository changes</p>;
+  }
   else if (!groups.length) {
     body = <p className="sw-diff-empty">No changes yet.</p>;
   }

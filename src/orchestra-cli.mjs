@@ -13,7 +13,7 @@ const usage = `Usage:
   orchestra codex:<provider> [path ...]             Codex with a provider from ~/.codex/config.toml
   orchestra demo                                    Simulated workspace, no sign-in needed
 
-Without a path, Orchestra opens the current Git repository.
+Without a path, Orchestra opens the current folder. A folder may be one repository or hold several.
 Codex starts on port 4317 and Claude on 4327; each moves to the next free port.`;
 
 function executable(path) {

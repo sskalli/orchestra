@@ -65,9 +65,8 @@ async function readCommand(request: IncomingMessage) {
     throw new CommandTooLarge(`Message is too long (more than ${messageCharacterLimit.toLocaleString("en-US")} characters).`);
   }
   const command = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-  if (command?.type === "createTask" && typeof command.name === "string" &&
-      Array.isArray(command.projectIds) && command.projectIds.every((id: unknown) => typeof id === "string")) {
-    return { type: "createTask" as const, name: command.name, projectIds: command.projectIds as string[],
+  if (command?.type === "createTask" && typeof command.name === "string") {
+    return { type: "createTask" as const, name: command.name,
       model: modelChoice(command.model, "model"), effort: modelChoice(command.effort, "reasoning effort") };
   }
   if (typeof command?.agentId !== "string") throw new Error("Invalid agent");
@@ -157,9 +156,8 @@ const server = createServer(async (request, response) => {
   if (request.method === "GET" && path === "/api/skills") {
     const engineName = runtime.snapshot().provider.name === "claude" ? "Claude" : "Codex";
     try {
-      const projects = new URL(request.url ?? "/", origin).searchParams.get("projects");
       // Skill file paths stay on the server; the composer only needs names and descriptions.
-      const skills = (await runtime.skills(projects ? projects.split(",") : []))
+      const skills = (await runtime.skills())
         .map(({ name, description, argumentHint }) => ({ name, description, argumentHint }));
       response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ engine: engineName, skills }));
     } catch (error) {

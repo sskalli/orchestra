@@ -113,7 +113,7 @@ async function setup(t: { after: (fn: () => Promise<void>) => void }, configure?
   });
   await runtime.start();
   if (!fake.limitAtStartup) assert.equal(runtime.snapshot().provider.state, "ready");
-  const agentId = String(await runtime.command({ type: "createTask", name: "Recovery", projectIds: [] }));
+  const agentId = String(await runtime.command({ type: "createTask", name: "Recovery" }));
   const task = () => runtime.snapshot().agents.find(({ id }) => id === agentId)!;
   const settled = () => waitFor(() => task().status !== "working" && !task().canCancel);
   const send = async (text: string) => {
@@ -220,7 +220,7 @@ test("only the latest failed plain user message offers Retry", () => {
 
 test("a provider retry in one task does not block the other tasks", async (t) => {
   const { runtime, fake, agentId, task } = await setup(t);
-  const otherId = String(await runtime.command({ type: "createTask", name: "Other", projectIds: [] }));
+  const otherId = String(await runtime.command({ type: "createTask", name: "Other" }));
   const other = () => runtime.snapshot().agents.find(({ id }) => id === otherId)!;
   fake.scripts = ["slow-reconnect"];
   await runtime.command({ type: "send", agentId, text: "Long task" });
@@ -237,7 +237,7 @@ test("a provider retry in one task does not block the other tasks", async (t) =>
 
 test("usage-limit notices clear on another task's success and on an unrelated failure, but not on non-limit errors", async (t) => {
   const { runtime, fake, agentId, task, send } = await setup(t);
-  const otherId = String(await runtime.command({ type: "createTask", name: "Other", projectIds: [] }));
+  const otherId = String(await runtime.command({ type: "createTask", name: "Other" }));
   const other = () => runtime.snapshot().agents.find(({ id }) => id === otherId)!;
   fake.scripts = ["disk-quota"];
   await send("Write a file");

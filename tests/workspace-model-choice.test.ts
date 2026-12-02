@@ -39,7 +39,7 @@ test("a task's model and effort choice applies from the next Codex turn and surv
     { id: "fixture-mini", label: "Fixture mini", efforts: ["low"], defaultEffort: "low" },
   ] }, "pages are joined and hidden models left out");
 
-  const taskId = String(await runtime.command({ type: "createTask", name: "Chosen", projectIds: [], model: "fixture-mini", effort: "low" }));
+  const taskId = String(await runtime.command({ type: "createTask", name: "Chosen", model: "fixture-mini", effort: "low" }));
   assert.equal(trace().find(({ method }) => method === "thread/start").params.model, "fixture-mini");
   await runtime.command({ type: "send", agentId: taskId, text: "Draft a short heading." });
   await reply(taskId, 1);
@@ -74,7 +74,7 @@ test("a task's model and effort choice applies from the next Codex turn and surv
   assert.equal(agent(taskId).modelSettings?.requestedEffort, "high");
   await assert.rejects(runtime.command({ type: "setModel", agentId: taskId, effort: "turbo" }), /supported reasoning effort/);
   assert.equal(agent(taskId).modelSettings?.requestedEffort, "high");
-  await assert.rejects(runtime.command({ type: "createTask", name: "Bad", projectIds: [], effort: "turbo" }), /supported reasoning effort/);
+  await assert.rejects(runtime.command({ type: "createTask", name: "Bad", effort: "turbo" }), /supported reasoning effort/);
   assert.equal(runtime.snapshot().agents.length, 1, "a rejected choice opens no task");
 
   await runtime.command({ type: "archive", agentId: taskId });

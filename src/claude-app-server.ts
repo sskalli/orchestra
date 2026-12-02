@@ -68,8 +68,10 @@ type Run = {
   finished: boolean;
   /** Claude ended its response while background subagents still run; the query stays open so they keep running. */
   waiting: boolean;
-  /** The turn may write its repositories (a repository task), not a read-only general chat. */
+  /** The turn may write somewhere, so sandboxed commands run without asking; a grant during the turn turns it on. */
   writeTurn: boolean;
+  /** Folders the turn's file tools may write, including those the user allowed during the turn. */
+  writable: string[];
   /** The folder each tool call runs in, by tool use ID, as Claude Code reports it to hooks. */
   toolFolders: Map<string, string>;
   /** Shell commands running now, by tool use ID; a network request names the command when only one runs. */
@@ -122,6 +124,18 @@ function zodShape(schema: JsonSchema) {
 export function sessionGrants(suggestions: PermissionUpdate[] | undefined): PermissionUpdate[] {
   return (suggestions ?? []).filter((update) => update.type === "addRules" || update.type === "addDirectories")
     .map((update) => ({ ...update, destination: "session" as const }));
+}
+
+/**
+ * Lets the rest of the session write folders the user allowed during a turn: an Edit allow rule, which Claude Code also
+ * adds to the folders sandboxed commands may write, and the folders as working directories for its file tools.
+ */
+export function folderGrants(roots: string[]): PermissionUpdate[] {
+  if (!roots.length) return [];
+  return [
+    { type: "addRules", rules: roots.map((root) => ({ toolName: "Edit", ruleContent: `/${root}/**` })), behavior: "allow", destination: "session" },
+    { type: "addDirectories", directories: roots, destination: "session" },
+  ];
 }
 
 /** Sends edits back to Orchestra for approval in planning turns, even when a settings rule would allow them. */
@@ -521,8 +535,8 @@ export class ClaudeAppServer implements ProviderServer {
       },
       sandbox: {
         enabled: true, failIfUnavailable: true, autoAllowBashIfSandboxed: implementation, allowUnsandboxedCommands: true,
-        // Repository tasks may reach their Git remotes and package registries, and write tool caches such as ~/.npm.
-        ...(implementation ? { network: { allowedDomains: allowedHosts(roots) }, filesystem: { allowWrite: toolCacheFolders() } } : {}),
+        // A task that may write reaches those repositories' Git remotes and the package registries, and writes tool caches such as ~/.npm.
+        ...(implementation ? { network: { allowedDomains: allowedHosts(writable) }, filesystem: { allowWrite: toolCacheFolders() } } : {}),
       },
       ...(process.env.CLAUDE_BIN ? { pathToClaudeCodeExecutable: process.env.CLAUDE_BIN } : {}),
       abortController: abort,
@@ -534,7 +548,7 @@ export class ClaudeAppServer implements ProviderServer {
       threadId: thread.id, turn, query: this.query({ prompt: input, options }), input, abort,
       unanswered: new Set([first.uuid!]), interrupted: false, streamItems: new Map(), blockItems: new Map(),
       children: new Map(), requests: new Set(), finished: false, waiting: false,
-      writeTurn: implementation, toolFolders: new Map(), toolCommands: new Map(), agentNames: new Map(),
+      writeTurn: implementation, writable: [...writable], toolFolders: new Map(), toolCommands: new Map(), agentNames: new Map(),
     };
     this.runs.set(thread.id, active);
     thread.turns = [...thread.turns.slice(-7), turn];
@@ -579,11 +593,19 @@ export class ClaudeAppServer implements ProviderServer {
           this.readableRoots.some((root) => insideRoot(root, realOrResolved(readPath)))) {
         return { behavior: "allow", updatedInput: input };
       }
-      // A repository task may write its repositories, and the sandbox keeps a command to those folders and its allowed
-      // hosts, so a sandboxed command runs even when Claude Code cannot analyse it (variables, loops, inline scripts).
+      // A task that may write keeps a command to its writable folders and allowed hosts through the sandbox, so a
+      // sandboxed command runs even when Claude Code cannot analyse it (variables, loops, inline scripts).
       if (toolName === "Bash" && run.writeTurn && input.dangerouslyDisableSandbox !== true) return { behavior: "allow", updatedInput: input };
+      const editedPath = writeTools.has(toolName)
+        ? (typeof input.file_path === "string" ? input.file_path : typeof input.notebook_path === "string" ? input.notebook_path : undefined) : undefined;
+      // A folder the user allowed earlier in this turn, which the turn's settings did not include yet.
+      if (editedPath && isAbsolute(editedPath) && !editedPath.includes("\0") &&
+          run.writable.some((root) => insideRoot(realOrResolved(root), realOrResolved(editedPath)))) {
+        return { behavior: "allow", updatedInput: input };
+      }
       const grants = sessionGrants(options.suggestions);
-      const decisions = ["accept", ...(grants.length ? ["acceptForSession"] : []), "decline"];
+      // Orchestra can allow the folders of a write or the repository a command runs in for the rest of the task.
+      const decisions = ["accept", ...(grants.length || writeTools.has(toolName) || toolName === "Bash" ? ["acceptForSession"] : []), "decline"];
       const itemId = randomUUID();
       const base = { threadId, turnId: run.turn.id, itemId, startedAtMs: Date.now() };
       // A background agent's request goes to the task's own approval card, naming the agent.
@@ -611,19 +633,25 @@ export class ClaudeAppServer implements ProviderServer {
         params = { ...base, command, cwd, summary, reason, ...(requestedBy !== undefined ? { requestedBy: requestedBy || "Background agent" } : {}),
           ...(host ? { networkApprovalContext: { host } } : {}), availableDecisions: decisions };
       }
-      let response: { decision?: unknown };
+      let response: { decision?: unknown; writableRoots?: unknown };
       try {
         response = await this.request(method, params, options.signal);
       } catch {
         return { behavior: "deny", message: "The approval request was withdrawn." };
       }
-      return this.permissionResult(response?.decision, input, grants);
+      const roots = response?.decision === "acceptForSession" && Array.isArray(response.writableRoots)
+        ? response.writableRoots.filter((root): root is string => typeof root === "string" && isAbsolute(root)) : [];
+      if (roots.length && !run.finished) {
+        run.writable.push(...roots);
+        run.writeTurn = true;
+      }
+      return this.permissionResult(response?.decision, input, [...grants, ...folderGrants(roots)]);
     };
   }
 
   private permissionResult(decision: unknown, input: Record<string, unknown>, grants: PermissionUpdate[]): PermissionResult {
     if (decision === "accept") return { behavior: "allow", updatedInput: input };
-    if (decision === "acceptForSession" && grants.length) return { behavior: "allow", updatedInput: input, updatedPermissions: grants };
+    if (decision === "acceptForSession") return { behavior: "allow", updatedInput: input, ...(grants.length ? { updatedPermissions: grants } : {}) };
     if (decision === "cancel") return { behavior: "deny", message: "The user declined this request and stopped the turn.", interrupt: true };
     return { behavior: "deny", message: "The user declined this request." };
   }

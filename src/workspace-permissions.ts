@@ -28,7 +28,7 @@ export function remoteHost(url: string) {
 
 const remoteHosts = new Map<string, string[]>();
 
-/** Hosts a repository task may reach without asking: its repositories' Git remotes and the package registries. */
+/** Hosts a task may reach without asking: the Git remotes of the repositories it may write, and the package registries. */
 export function allowedHosts(repositories: string[]) {
   const hosts = new Set(packageRegistries);
   for (const repository of repositories) {
@@ -88,7 +88,8 @@ export function explainApproval(request: ApprovalRequest): ApprovalExplanation {
     if (outside) {
       parts.push("The agent asked to run this command without the sandbox. It could then change any file your user account can and reach any host.");
     } else if (!writeTurn) {
-      parts.push("This chat has no write access, so it asks before commands that Claude Code can't confirm only read files.");
+      parts.push("This task can't write to the workspace yet, so it asks before commands that Claude Code can't confirm only read files. " +
+        "Allow for this task also lets it write the repository the command runs in.");
     }
     if (decisionReason && uncheckableCommand.test(decisionReason)) {
       parts.push("Claude Code can't check what this command does before it runs, because it uses variables, loops, substitutions or an inline script.");
