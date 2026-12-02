@@ -19,6 +19,7 @@
     "test": "node --test tests/*.test.ts",
     "orchestra": "node src/orchestra-cli.mjs",
     "desktop": "node src/orchestra-cli.mjs --desktop",
+    "desktop:dev": "ORCHESTRA_DESKTOP_NO_SANDBOX=1 node src/orchestra-cli.mjs --desktop",
     "desktop:icons": "electron src/desktop/render-icons.mjs",
     "desktop:dist": "npm run --silent build && electron-builder --linux"
   },

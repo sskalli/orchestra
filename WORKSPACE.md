@@ -24,7 +24,7 @@ Add `--desktop` to any launch to open the workspace in the Orchestra desktop win
 
 Closing the window keeps Orchestra running in the system tray. **Show Orchestra** in the tray menu, or launching it again, brings the window back. **Quit** in the tray menu or Ctrl+Q stops the server. Only one desktop app runs at a time. Unseen alerts show as a badge count where the desktop supports it and as a yellow dot on the tray icon. A new alert sends a system notification while the window is not focused, and clicking it opens the task's chat. Links to other sites open in your browser.
 
-`npm run desktop:dist` builds a Linux AppImage and deb package in `release/`. The configuration also lists macOS (dmg) and Windows (nsis) targets. On Ubuntu 24.04 and later, Electron's sandbox helper needs root ownership when run from source; the launcher prints the command, or set `ORCHESTRA_DESKTOP_NO_SANDBOX=1`. The AppImage and the deb package handle this themselves.
+`npm run desktop:dist` builds a Linux AppImage and deb package in `release/`. The configuration also lists macOS (dmg) and Windows (nsis) targets. On Ubuntu 24.04 and later, Electron's sandbox helper needs root ownership when run from source; the launcher prints the command, or use `npm run desktop:dev -- claude ~/dev/app`, which sets `ORCHESTRA_DESKTOP_NO_SANDBOX=1` to open the window without Chromium's sandbox. The AppImage and the deb package handle this themselves.
 
 | Setting | Purpose |
 | --- | --- |
