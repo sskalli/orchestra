@@ -481,8 +481,7 @@ export class ClaudeAppServer implements ProviderServer {
     if (params.model !== undefined) config.model = claudeModel(params.model);
     if (params.effort !== undefined) config.effort = effortLevels.has(params.effort) ? params.effort : undefined;
     const implementation = params.sandboxPolicy?.type === "workspaceWrite";
-    const roots: string[] = Array.isArray(params.runtimeWorkspaceRoots) ? params.runtimeWorkspaceRoots : config.roots;
-    // Writable roots can add folders beyond the repositories, such as their Git data or folders the user allowed.
+    // The repositories and other folders the user allowed the task to write, with the repositories' Git data.
     const writable: string[] = implementation && Array.isArray(params.sandboxPolicy?.writableRoots) ? params.sandboxPolicy.writableRoots : [];
     const cwd: string = params.cwd ?? config.cwd;
     const input = new InputQueue();
@@ -514,7 +513,9 @@ export class ClaudeAppServer implements ProviderServer {
     };
     const options: Options = {
       cwd,
-      additionalDirectories: [...new Set([...roots, ...writable])].filter((root) => root !== cwd),
+      // Only folders the task may write: Claude Code accepts edits in its working directories and lets sandboxed
+      // commands write them. Workspace folders are read through the permission handler instead.
+      additionalDirectories: [...new Set(writable)].filter((root) => root !== cwd),
       ...(thread.started ? { resume: session, ...(thread.resumeAt ? { resumeSessionAt: thread.resumeAt } : {}) } : { sessionId: session }),
       systemPrompt: { type: "preset", preset: "claude_code", append: config.instructions + backgroundSubagentInstructions },
       ...(config.model ? { model: config.model } : {}),

@@ -123,7 +123,7 @@ test("Claude skills come from a prompt-less Claude Code query and hide session c
   await runtime.skills();
   assert.equal(queries.length, 1, "the list is cached");
   const [{ options, closed }] = queries;
-  assert.equal(options.cwd, root, "skills come from the workspace folder");
+  assert.equal(options.cwd, tmpdir(), "Claude Code loads project skills only from its working folder, which is each task's own");
   assert.deepEqual(options.settingSources, ["user", "project", "local"]);
   assert.equal(options.abortController.signal.aborted, true, "the listing process is stopped");
   assert.equal(options.env.ANTHROPIC_API_KEY, undefined);
@@ -137,7 +137,7 @@ test("the demo workspace offers sample skills", async () => {
   await runtime.close();
 });
 
-test("skills are listed once from every workspace folder", async (t) => {
+test("skills are listed once for the workspace", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "orchestra-skill-scopes-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const projects = [{ id: "api", path: join(root, "api") }, { id: "web", path: join(root, "web") }];
@@ -155,7 +155,8 @@ test("skills are listed once from every workspace folder", async (t) => {
     runtime.server = server;
     await runtime.skills();
     await runtime.skills();
-    assert.deepEqual(calls, [[projects[0].path, projects[1].path]], `${engine}: every task reads the whole workspace`);
+    assert.deepEqual(calls, engine === "codex" ? [[projects[0].path, projects[1].path]] : [[tmpdir()]],
+      `${engine}: one list serves every task`);
     await runtime.close();
   }
 });

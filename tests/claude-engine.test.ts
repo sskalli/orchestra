@@ -263,7 +263,8 @@ test("the first write to a Claude task's repository asks once, then the task wri
       const first = await io.nextUser();
       turns.push(io.options);
       const signal = new AbortController().signal;
-      assert.ok(io.options.additionalDirectories.includes(root), "every workspace folder is readable");
+      assert.ok(!io.options.additionalDirectories.includes(root),
+        "workspace folders are not working directories, where Claude Code would accept edits and sandboxed writes");
       assert.notEqual(io.options.cwd, root, "the task runs in its own folder");
       assert.equal(io.options.permissionMode, "default");
       decisions.push(await io.options.canUseTool("Edit", { file_path: join(root, "src", "app.ts"), old_string: "a", new_string: "b" },

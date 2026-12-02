@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -100,6 +100,37 @@ test("a task in a folder of checkouts is allowed one repository at a time", asyn
   assert.deepEqual(replies.get("app-file"), { decision: "acceptForSession" });
   assert.deepEqual(task.agent.directTask.projectIds, ["dev/app"]);
   assert.deepEqual(runtime.diffSources(agentId)?.map(({ projectId, path }) => [projectId, path]), [["dev/app", checkouts.app]]);
+
+  // A link from the allowed repository into another one is not a write inside the grant.
+  symlinkSync(checkouts.lib, join(checkouts.app, "lib-link"));
+  const before = cards().length;
+  internal.onEvent({ method: "item/started", params: { threadId: task.threadId, turnId: task.run.turn.id,
+    item: { id: "linked", type: "fileChange", changes: [{ path: join(checkouts.app, "lib-link", "README.md"), kind: { type: "update" }, diff: "" }] } } });
+  await internal.onRequest({ id: "linked", method: "item/fileChange/requestApproval", params: {
+    threadId: task.threadId, turnId: task.run.turn.id, itemId: "linked" } });
+  assert.equal(cards().length, before + 1, "a write through a link out of the grant still asks");
+  assert.equal(replies.has("linked"), false);
+  await runtime.command({ type: "resolveCommandApproval", agentId, requestId: cards().at(-1)!.id, decision: "decline" });
+
+  // Allowing a host for the task does not also grant the repository the command runs in.
+  await internal.onRequest({ id: "network", method: "item/commandExecution/requestApproval", params: {
+    threadId: task.threadId, turnId: task.run.turn.id, itemId: "network", command: "npm install", cwd: checkouts.lib,
+    networkApprovalContext: { host: "registry.example.org" }, availableDecisions: ["accept", "acceptForSession", "decline"] } });
+  assert.equal(cards().at(-1)!.commandApproval?.grantRepositories, undefined);
+  await runtime.command({ type: "resolveCommandApproval", agentId, requestId: cards().at(-1)!.id, decision: "approveForSession" });
+  assert.deepEqual(task.agent.directTask.projectIds, ["dev/app"]);
+
+  // A grant that cannot be saved leaves no baseline or Git tracking behind for the repository.
+  await internal.onRequest({ id: "unsaved", method: "item/commandExecution/requestApproval", params: {
+    threadId: task.threadId, turnId: task.run.turn.id, itemId: "unsaved", command: "git switch -c fix",
+    cwd: checkouts.lib, availableDecisions: ["accept", "acceptForSession", "decline"] } });
+  const persist = internal.persist;
+  internal.persist = () => false;
+  await assert.rejects(runtime.command({ type: "resolveCommandApproval", agentId, requestId: cards().at(-1)!.id, decision: "approveForSession" }));
+  internal.persist = persist;
+  assert.deepEqual(task.agent.directTask.projectIds, ["dev/app"]);
+  assert.deepEqual(task.agent.checkoutBases.map(({ projectId }: { projectId: string }) => projectId), ["dev/app"]);
+  assert.equal(task.gitWatch.refs.has("dev/group/lib"), false);
 
   internal.onEvent({ method: "turn/completed", params: { threadId: task.threadId, turn: { id: task.run.turn.id, status: "completed" } } });
   await runtime.command({ type: "send", agentId, text: "Continue." });

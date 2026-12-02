@@ -60,7 +60,9 @@ export function filterAgentsByProject<T extends FilterableAgent>(agents: readonl
     }
     return root.id;
   };
-  const visibleRoots = new Set(agents.filter((agent) => agentProjectIds(agent).some((id) => inProject(id, checked))).map(rootOf));
+  // A task that writes no repository yet reads the whole workspace, so it shows under every project.
+  const visibleRoots = new Set(agents.filter((agent) => (checked.size > 0 && agent.directTask && !agent.directTask.projectIds.length) ||
+    agentProjectIds(agent).some((id) => inProject(id, checked))).map(rootOf));
   return agents.filter((agent) => visibleRoots.has(rootOf(agent)));
 }
 

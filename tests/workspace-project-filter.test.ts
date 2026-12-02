@@ -11,6 +11,7 @@ const agents = [
   { id: "general-grandchild", parentId: "general-child" },
   { id: "multi", directTask: { projectIds: ["web", "docs"] }, projectId: "web" },
   { id: "orphan-child", parentId: "archived-root", projectId: "docs" },
+  { id: "nested", directTask: { projectIds: ["web/tools/cli"] } },
 ];
 const ids = (list: { id: string }[]) => list.map(({ id }) => id);
 
@@ -19,10 +20,12 @@ test("the workspace filter shows every task", () => {
 });
 
 test("a task shows when it or any subagent works in a checked project, with its whole subtree", () => {
-  assert.deepEqual(ids(filterAgentsByProject(agents, { mode: "projects", projectIds: ["api"] })), ["api-task", "api-child"]);
+  const readOnly = ["general", "general-child", "general-grandchild"];
+  assert.deepEqual(ids(filterAgentsByProject(agents, { mode: "projects", projectIds: ["api"] })), ["api-task", "api-child", ...readOnly],
+    "a task that writes no repository yet reads every project, so it shows under each");
   assert.deepEqual(ids(filterAgentsByProject(agents, { mode: "projects", projectIds: ["web"] })),
-    ["general", "general-child", "general-grandchild", "multi"], "a subagent's project brings in its main task");
-  assert.deepEqual(ids(filterAgentsByProject(agents, { mode: "projects", projectIds: ["docs"] })), ["multi", "orphan-child"],
+    [...readOnly, "multi", "nested"], "a repository found inside a plain folder belongs to that folder");
+  assert.deepEqual(ids(filterAgentsByProject(agents, { mode: "projects", projectIds: ["docs"] })), [...readOnly, "multi", "orphan-child"],
     "a subagent whose parent is not on the map counts as a main task");
   assert.deepEqual(ids(filterAgentsByProject(agents, { mode: "projects", projectIds: [] })), []);
 });

@@ -10,7 +10,7 @@ import { toolCacheFolders } from "./workspace-permissions.ts";
 import { agentColorPattern, randomAgentColor } from "./workspace-agent-appearance.ts";
 import type { Event, Id, Thread, Turn } from "./app-server.ts";
 import { deleteRef, describeGitActivity, forkPoint, listWorktrees, readRefState, snapshotCheckout } from "./workspace-git-activity.ts";
-import { discoverRepositories, insideFolder, repositoryContaining } from "./workspace-repositories.ts";
+import { discoverRepositories, insideFolder, realLocation, repositoryContaining } from "./workspace-repositories.ts";
 import type { WorkspaceRepository } from "./workspace-repositories.ts";
 import type { RefState } from "./workspace-git-activity.ts";
 import { chooseModelSettings, modelOptions, newTaskEffortFor, recordReportedModel, selectModelSettings, turnModelParams, validateEffort, withDefaultEffort } from "./workspace-models.ts";
@@ -420,7 +420,9 @@ export class WorkspaceRuntime {
 
   /** Every task reads all workspace folders, so the skills of all of them apply. */
   private skillCatalog() {
-    const cwds = this.workspaceFolders();
+    // Claude Code loads project skills only from its working folder, each task's own folder, so it offers the user's
+    // skills; Codex lists every workspace folder's skills.
+    const cwds = this.engine === "claude" ? [tmpdir()] : this.workspaceFolders();
     return this.skillList ??= new SkillCatalog(async () => normalizeSkills(
       await this.server!.call<ProviderSkillsResponse>("skills/list", { cwds }, 30_000)));
   }
@@ -1040,7 +1042,9 @@ export class WorkspaceRuntime {
             if (path) void deleteRef(path, taskStartRef(entry.agent.id));
           }
           const folder = entry.agent.directTask?.folder;
-          if (folder && this.store && dirname(folder) === this.store.taskFoldersPath) rmSync(folder, { recursive: true, force: true });
+          if (folder && this.store && dirname(folder) === this.store.taskFoldersPath) {
+            try { rmSync(folder, { recursive: true, force: true }); } catch {}
+          }
         }
       } else {
         const archiveDates = affected.map((entry) => entry.agent.archivedAt);
@@ -1288,7 +1292,10 @@ export class WorkspaceRuntime {
 
   /** The task's own working folder, fixed for the task, since a Claude Code session resumes only in its folder. */
   private sessionCwd(session: AgentSession) {
-    return session.agent.directTask?.folder ?? tmpdir();
+    const folder = session.agent.directTask?.folder ?? tmpdir();
+    // State cleanup or a reboot (for a folder under the temporary directory) may have removed it.
+    try { mkdirSync(folder, { recursive: true, mode: 0o700 }); } catch {}
+    return folder;
   }
 
   private threadPermissions() {
@@ -2086,19 +2093,28 @@ export class WorkspaceRuntime {
     // snapshot of its checkout, so the changes view and Git notes include that write.
     const repositories = decision === "approveForSession"
       ? (approval.grantRepositories ?? []).filter((repository) => !task.projectIds.includes(repository) && this.repositoryPath(repository)) : [];
+    // Read into a staged watch; it joins the task only once the grant is saved, so a dropped grant leaves no baseline.
+    const staged: GitWatch = { refs: new Map(), worktrees: new Map() };
+    const stagedBases: { projectId: string; base: string }[] = [];
+    const discardStaged = () => {
+      for (const { projectId } of stagedBases) {
+        const path = this.repositoryPath(projectId);
+        if (path) void deleteRef(path, taskStartRef(session.agent.id));
+      }
+    };
     if (repositories.length) {
       entry.resolving = true;
       try {
-        const watch = session.gitWatch ?? { refs: new Map(), worktrees: new Map() };
-        await Promise.all(repositories.map((repository) => this.watchRepository(session, watch, repository)));
-        session.gitWatch ??= watch;
+        await Promise.all(repositories.map((repository) => this.watchRepository(session, staged, repository, stagedBases)));
       } finally {
         entry.resolving = false;
       }
       if (session.run !== run || run.interrupting || run.commandApprovals?.get(id) !== entry || approval.status !== "pending") {
+        discardStaged();
         throw new Error("This approval is no longer pending.");
       }
     }
+    const previousBases = session.agent.checkoutBases;
     // Allowing a request for the task also lets later turns write its folders without asking again.
     const previousGrants = session.agent.grantedPaths;
     const previousRepositories = task.projectIds;
@@ -2108,13 +2124,22 @@ export class WorkspaceRuntime {
     const listed = decision === "approveForSession" ? (approval.grantPaths ?? []).filter((path) => !previousGrants?.includes(path)) : [];
     const folders = listed.filter((path) => !repositoryFolders.has(path));
     if (folders.length) session.agent.grantedPaths = [...(previousGrants ?? []), ...folders];
-    if (repositories.length) task.projectIds = [...previousRepositories, ...repositories];
+    if (repositories.length) {
+      task.projectIds = [...previousRepositories, ...repositories];
+      if (stagedBases.length) session.agent.checkoutBases = [...(previousBases ?? []), ...stagedBases];
+    }
     // Save a consumed request before handing it off, without claiming delivery.
     approval.status = "unconfirmed";
     const saved = this.persist();
     if (!saved) {
       session.agent.grantedPaths = previousGrants;
       task.projectIds = previousRepositories;
+      session.agent.checkoutBases = previousBases;
+      discardStaged();
+    } else if (repositories.length) {
+      const watch = session.gitWatch ??= { refs: new Map(), worktrees: new Map() };
+      for (const [key, value] of staged.refs) watch.refs.set(key, value);
+      for (const [key, value] of staged.worktrees) watch.worktrees.set(key, value);
     }
     const allowed = granting && saved && this.available && !this.storageFailed;
     // The Claude engine lets the rest of the running turn write the granted folders too.
@@ -2149,12 +2174,14 @@ export class WorkspaceRuntime {
     const candidates = [
       ...(view.writePaths ?? []).map((path) => ({ path, folder: true })),
       ...(view.files ?? []).map((file) => ({ path: dirname(file), folder: !tooBroad(dirname(file)) })),
-      ...(view.kind === "command" && view.cwd ? [{ path: view.cwd, folder: false }] : []),
+      // A request for network access is about a host, not the folder the command runs in.
+      ...(view.kind === "command" && view.cwd && !view.network ? [{ path: view.cwd, folder: false }] : []),
     ];
     for (const { path, folder } of candidates) {
       if (!isAbsolute(path)) continue;
       const repository = repositoryContaining(this.repositories, path);
       if (repository) {
+        if (tooBroad(repository.path)) continue;
         if (!granted.includes(repository.id) && !repositories.includes(repository)) repositories.push(repository);
       } else if (folder && !writable.some((root) => insideFolder(root, path)) && !folders.includes(path)) folders.push(path);
     }
@@ -2168,8 +2195,10 @@ export class WorkspaceRuntime {
   private alreadyWritable(session: AgentSession, view: Omit<PermissionApproval, "status">) {
     if (view.kind === "command" || view.network || view.readPaths?.length) return false;
     const paths = [...(view.files ?? []), ...(view.writePaths ?? [])];
-    const writable = this.directTaskWriteRoots(session);
-    return paths.length > 0 && paths.every((path) => isAbsolute(path) && writable.some((root) => insideFolder(root, path)));
+    const writable = this.directTaskWriteRoots(session).map((root) => realLocation(root));
+    // Both the path as given and where it leads must stay inside, so a link out of a repository still asks.
+    return paths.length > 0 && paths.every((path) => isAbsolute(path) &&
+      [path, realLocation(path)].every((location) => writable.some((root) => insideFolder(root, location))));
   }
 
   /** Other tasks running a turn in a repository this task works in. */
@@ -2204,7 +2233,8 @@ export class WorkspaceRuntime {
     session.gitWatch = watch;
   }
 
-  private async watchRepository(session: AgentSession, watch: GitWatch, projectId: string) {
+  /** Reads one writable repository into the watch; a first snapshot goes to `bases` when given, else to the task. */
+  private async watchRepository(session: AgentSession, watch: GitWatch, projectId: string, bases?: { projectId: string; base: string }[]) {
     const { agent } = session;
     const repository = this.repositoryPath(projectId);
     if (!repository) return;
@@ -2213,7 +2243,8 @@ export class WorkspaceRuntime {
     if (worktrees) watch.worktrees.set(projectId, new Set(worktrees.filter(({ main }) => !main).map(({ path }) => path)));
     if (agent.checkoutBases?.some((entry) => entry.projectId === projectId)) return;
     const base = await snapshotCheckout(repository, taskStartRef(agent.id));
-    if (base && !agent.checkoutBases?.some((entry) => entry.projectId === projectId)) {
+    if (base && bases) bases.push({ projectId, base });
+    else if (base && !agent.checkoutBases?.some((entry) => entry.projectId === projectId)) {
       agent.checkoutBases = [...(agent.checkoutBases ?? []), { projectId, base }];
     }
   }
