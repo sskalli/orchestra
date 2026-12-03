@@ -1,7 +1,7 @@
 // Launch logic shared by the terminal launcher and the desktop shell.
 import { accessSync, constants } from "node:fs";
 import { spawnSync } from "node:child_process";
-import { delimiter, join } from "node:path";
+import { basename, delimiter, join, resolve } from "node:path";
 
 const modes = /^(codex(:.+)?|claude|demo)$/;
 
@@ -9,7 +9,18 @@ export function isMode(arg) {
   return typeof arg === "string" && modes.test(arg);
 }
 
-/** Turns `orchestra <mode> [path | --project ID=path ...]` into the workspace server's arguments. */
+/** A project ID from a folder name: letters, digits, "-" and "_", unique among those already taken. */
+export function folderId(path, taken = []) {
+  const base = basename(resolve(path)).replace(/[^a-zA-Z0-9_-]+/g, "-").replace(/^[^a-zA-Z0-9]+/, "") || "folder";
+  let id = base;
+  for (let suffix = 2; taken.includes(id); suffix++) id = `${base}-${suffix}`;
+  return id;
+}
+
+/**
+ * Turns `orchestra <mode> [path ... | --project ID=path ...]` into the workspace server's arguments. One path keeps
+ * the single-folder form; several paths become projects named after their folders.
+ */
 export function serverArguments(mode, args) {
   const [engine, provider = "openai"] = mode.split(":");
   if (engine === "demo") {
@@ -19,7 +30,16 @@ export function serverArguments(mode, args) {
   const rest = [...args];
   const serverArgs = ["--engine", engine];
   if (provider !== "openai") serverArgs.push("--provider", provider);
-  if (rest.length && !rest[0].startsWith("-")) serverArgs.push("--live", rest.shift());
+  const paths = [];
+  while (rest.length && !rest[0].startsWith("-")) paths.push(rest.shift());
+  if (paths.length === 1) serverArgs.push("--live", paths[0]);
+  else {
+    const ids = [];
+    for (const path of paths) {
+      ids.push(folderId(path, ids));
+      serverArgs.push("--project", `${ids.at(-1)}=${resolve(path)}`);
+    }
+  }
   serverArgs.push(...rest);
   return { engine, provider, serverArgs };
 }

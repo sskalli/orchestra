@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { resolveProjects } from "../src/workspace-projects.ts";
-import { discoverRepositories, repositoryContaining } from "../src/workspace-repositories.ts";
+import { commandPaths, discoverRepositories, instructionContext, instructionFiles, repositoryContaining } from "../src/workspace-repositories.ts";
+import { homedir } from "node:os";
 import { WorkspaceRuntime } from "../src/workspace-runtime.ts";
 
 function git(cwd: string, ...args: string[]) {
@@ -70,7 +71,14 @@ test("a task in a folder of checkouts is allowed one repository at a time", asyn
   };
   const agentId = String(await runtime.command({ type: "createTask", name: "Fix the app" }));
   const task = internal.sessions.get(agentId);
+  writeFileSync(join(checkouts.app, "AGENTS.md"), "Run npm test before committing.\n");
+  writeFileSync(join(checkouts.lib, "AGENTS.md"), "Library rules.\n");
   await runtime.command({ type: "send", agentId, text: "Fix the app." });
+  assert.equal(requests.findLast(({ method }) => method === "turn/start")!.params.additionalContext.orchestra_repository_instructions, undefined,
+    "no repository's instructions are sent before the task works in one");
+  // Codex reports where its commands run; that repository's instructions follow with the next turn.
+  internal.onEvent({ method: "item/completed", params: { threadId: task.threadId, turnId: task.run.turn.id,
+    item: { id: "look", type: "commandExecution", command: "rg TODO src", cwd: checkouts.app, status: "completed", exitCode: 0 } } });
   const cards = () => runtime.snapshot().agents.find(({ id }) => id === agentId)!.messages.filter(({ commandApproval }) => commandApproval);
 
   // A command the agent runs in a repository can allow that repository for the task.
@@ -139,9 +147,18 @@ test("a task in a folder of checkouts is allowed one repository at a time", asyn
   assert.ok(policy.writableRoots.includes(checkouts.app));
   assert.ok(!policy.writableRoots.includes(checkouts.lib), "other repositories in the folder still ask");
   assert.ok(!policy.writableRoots.includes(dev));
+  const instructions = requests.findLast(({ method }) => method === "turn/start")!.params.additionalContext.orchestra_repository_instructions.value;
+  assert.match(instructions, /Run npm test before committing\./);
   const access = JSON.parse(requests.findLast(({ method }) => method === "turn/start")!.params.additionalContext.orchestra_repository_access.value);
   assert.deepEqual(access.repositories.map(({ id, writable }: { id: string; writable: boolean }) => [id, writable]),
     [["dev/app", true], ["dev/group/lib", false]]);
+
+  internal.onEvent({ method: "item/completed", params: { threadId: task.threadId, turnId: task.run.turn.id,
+    item: { id: "again", type: "commandExecution", command: "npm test", cwd: checkouts.app, status: "completed", exitCode: 0 } } });
+  internal.onEvent({ method: "turn/completed", params: { threadId: task.threadId, turn: { id: task.run.turn.id, status: "completed" } } });
+  await runtime.command({ type: "send", agentId, text: "And now?" });
+  assert.equal(requests.findLast(({ method }) => method === "turn/start")!.params.additionalContext.orchestra_repository_instructions, undefined,
+    "instructions already in the conversation are not sent again");
 
   // The grant survives a restart: the nested repository's ID is valid in saved state.
   const saved = structuredClone(task.agent);
@@ -150,4 +167,23 @@ test("a task in a folder of checkouts is allowed one repository at a time", asyn
   restored.restore([{ agent: saved }]);
   assert.deepEqual(restored.sessions.get(agentId).agent.directTask.projectIds, ["dev/app"]);
   assert.equal(restored.sessions.get(agentId).agent.directTask.folder, task.agent.directTask.folder);
+});
+
+test("a repository's instruction files are found from its root down to the folder in use, and sent once", (t) => {
+  const { dev, checkouts } = folderOfCheckouts(t);
+  const repositories = [{ id: "dev/app", path: checkouts.app, projectId: "dev" }, { id: "dev/group/lib", path: checkouts.lib, projectId: "dev" }];
+  mkdirSync(join(checkouts.app, "packages", "web", "src"), { recursive: true });
+  writeFileSync(join(checkouts.app, "CLAUDE.md"), "Root rules.\n");
+  writeFileSync(join(checkouts.app, "packages", "web", "AGENTS.md"), "Web package rules.\n");
+  writeFileSync(join(dev, "AGENTS.md"), "Not in a repository.\n");
+  const files = instructionFiles(repositories, [join(checkouts.app, "packages", "web", "src", "new-file.ts"), join(dev, "notes.txt")]);
+  assert.deepEqual(files.map(({ file }) => file), [join(checkouts.app, "CLAUDE.md"), join(checkouts.app, "packages", "web", "AGENTS.md")]);
+  const sent = new Set<string>();
+  const text = instructionContext(files, sent)!;
+  assert.ok(text.indexOf("Root rules.") < text.indexOf("Web package rules."), "the repository root comes first");
+  assert.equal(instructionContext(files, sent), undefined, "files already sent are not sent again");
+  writeFileSync(join(checkouts.lib, "AGENTS.md"), "x".repeat(20_000));
+  assert.match(instructionContext(instructionFiles(repositories, [checkouts.lib]), new Set())!, /Truncated: read .*AGENTS\.md for the rest/);
+  assert.deepEqual(commandPaths("cd ~/dev/app && cat '/srv/x y' /etc/hosts", "/work"),
+    ["/work", join(homedir(), "dev/app"), "/srv/x", "/etc/hosts"]);
 });

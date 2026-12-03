@@ -164,7 +164,7 @@ test("Claude permission prompts become approval cards and return the user's deci
       writeDecision = await io.options.canUseTool("Write", { file_path: "/elsewhere/notes.md", content: "x" },
         { signal, blockedPath: "/elsewhere/notes.md" });
       subagentDecision = await io.options.canUseTool("Bash", { command: "rm -rf build" }, { signal, agentID: "agent-1" });
-      const edits = io.options.hooks.PreToolUse.find(({ matcher }: { matcher: string }) => matcher.includes("Write"));
+      const edits = io.options.hooks.PreToolUse.find(({ matcher }: { matcher: string }) => matcher.includes("Write") && !matcher.includes("Read"));
       assert.deepEqual(edits.matcher.split("|").sort(), ["Edit", "MultiEdit", "NotebookEdit", "Write"]);
       const hook = await edits.hooks[0]({}, "tool-1", { signal });
       assert.equal(hook.hookSpecificOutput.permissionDecision, "ask");
@@ -306,6 +306,34 @@ test("the first write to a Claude task's repository asks once, then the task wri
   assert.equal(turns[1].sandbox.autoAllowBashIfSandboxed, true);
   assert.ok(turns[1].sandbox.network.allowedDomains.includes("git.example.org"), "the granted repository's remote is reachable");
   assert.equal(turns[1].cwd, turns[0].cwd, "the working folder stays the same, so the Claude session resumes");
+});
+
+test("a Claude agent gets a repository's instructions the first time a tool works in it", async (t) => {
+  const contexts: (string | undefined)[] = [];
+  let root = "";
+  const { runtime, agent, root: workspace } = await claudeWorkspace(t, [
+    async function* (io) {
+      const first = await io.nextUser();
+      const signal = new AbortController().signal;
+      const hook = io.options.hooks.PreToolUse.find(({ matcher }: { matcher: string }) => matcher.includes("Read")).hooks[0];
+      const use = async (tool_name: string, tool_input: object, agent_id?: string) => (await hook({ hook_event_name: "PreToolUse",
+        tool_name, tool_input, cwd: io.options.cwd, ...(agent_id ? { agent_id } : {}) }, "tool", { signal })).hookSpecificOutput?.additionalContext;
+      contexts.push(await use("Grep", { pattern: "x" }));
+      contexts.push(await use("Bash", { command: `cd ${root} && npm test` }));
+      contexts.push(await use("Read", { file_path: join(root, "src", "a.ts") }));
+      contexts.push(await use("Read", { file_path: join(root, "src", "a.ts") }, "agent-1"));
+      yield result([first.uuid]);
+    },
+  ], {}, true);
+  root = workspace;
+  writeFileSync(join(root, "CLAUDE.md"), "Use tabs.\n");
+  const agentId = String(await runtime.command({ type: "createTask", name: "Rules" }));
+  await runtime.command({ type: "send", agentId, text: "Fix it" });
+  await until(() => agent(agentId).status === "done", "the turn");
+  assert.equal(contexts[0], undefined, "a tool outside the repositories adds nothing");
+  assert.match(contexts[1] ?? "", /Use tabs\./, "a command run in the repository brings its instructions");
+  assert.equal(contexts[2], undefined, "they are sent once");
+  assert.match(contexts[3] ?? "", /Use tabs\./, "a background agent has its own context and gets them too");
 });
 
 test("Claude subagents appear as native children and workspace tools reach the task", async (t) => {

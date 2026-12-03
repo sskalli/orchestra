@@ -10,7 +10,7 @@ import { toolCacheFolders } from "./workspace-permissions.ts";
 import { agentColorPattern, randomAgentColor } from "./workspace-agent-appearance.ts";
 import type { Event, Id, Thread, Turn } from "./app-server.ts";
 import { deleteRef, describeGitActivity, forkPoint, listWorktrees, readRefState, snapshotCheckout } from "./workspace-git-activity.ts";
-import { discoverRepositories, insideFolder, realLocation, repositoryContaining } from "./workspace-repositories.ts";
+import { commandPaths, discoverRepositories, insideFolder, instructionContext, instructionFiles, realLocation, repositoryContaining } from "./workspace-repositories.ts";
 import type { WorkspaceRepository } from "./workspace-repositories.ts";
 import type { RefState } from "./workspace-git-activity.ts";
 import { chooseModelSettings, modelOptions, newTaskEffortFor, recordReportedModel, selectModelSettings, turnModelParams, validateEffort, withDefaultEffort } from "./workspace-models.ts";
@@ -160,6 +160,10 @@ type AgentSession = {
   gitWatch?: GitWatch;
   /** The task's Git readings, run one after another, including a finished turn's last one. */
   gitChain?: Promise<void>;
+  /** Repository instruction files already in each agent's context, by agent ("" for the task's own conversation). */
+  instructionsSent?: Map<string, Set<string>>;
+  /** Paths the task's Codex turn worked in, whose repositories' instructions go to the next turn. */
+  touchedPaths?: string[];
 };
 type GitWatch = {
   /** Branch tips per repository, to report commits and pushes made since. */
@@ -763,6 +767,8 @@ export class WorkspaceRuntime {
     const index = messages.indexOf(original);
     if (index < 0 || !this.isActive(session)) throw new Error("This conversation changed while the message was being edited.");
     const removed = new Set(messages.splice(index).map(({ id }) => id));
+    // The rewound conversation may have lost repository instructions sent after that point; send them again when needed.
+    delete session.instructionsSent;
     // A question whose answer was removed is open again; the edited message may answer it.
     for (const entry of messages) {
       if (entry.productQuestion?.status === "answered" && removed.has(entry.productQuestion.answerMessageId)) {
@@ -1334,7 +1340,10 @@ export class WorkspaceRuntime {
   private instructions(session: AgentSession) {
     return "Work directly with the user in this task. " +
       `You can read every folder of this workspace: ${JSON.stringify(this.projects)}. ` +
-      `Your working folder is ${JSON.stringify(this.sessionCwd(session))}. Change to a repository before working in it, and follow its AGENTS.md or CLAUDE.md. ` +
+      `Your working folder is ${JSON.stringify(this.sessionCwd(session))}. Change to a repository before working in it. ` +
+      (this.engine === "claude"
+        ? "When you first use a tool in a repository, Orchestra adds its AGENTS.md and CLAUDE.md to your context; follow them there. "
+        : "Read a repository's AGENTS.md or CLAUDE.md before changing it, and follow them there; Orchestra also adds them to your next turn once you have worked in it. ") +
       "The first time you write to a repository, the user is asked once; after they allow it for the task, you can write that repository and its Git data without asking again. " +
       "orchestra_repository_access lists the workspace repositories and the ones you can already write. " +
       "Discuss and plan first when the request is open. For code changes, work in a linked worktree under <repository>/.worktrees/<short-name> on a new branch " +
@@ -1415,6 +1424,34 @@ export class WorkspaceRuntime {
     const repositories = (session.agent.directTask?.projectIds ?? []).flatMap((id) =>
       [this.repositoryPath(id), this.repositories.find((entry) => entry.id === id)?.gitDirectory]);
     return [...new Set([...repositories.filter((path): path is string => Boolean(path)), ...(session.agent.grantedPaths ?? [])])];
+  }
+
+  /**
+   * Instructions of the repositories these paths are in that the agent has not been given yet. Only repositories the
+   * agent works in are sent, so a task in a folder of many checkouts reads just the ones it needs.
+   */
+  private repositoryInstructions(session: AgentSession, agentKey: string, paths: readonly string[]) {
+    const sent = (session.instructionsSent ??= new Map()).get(agentKey) ?? new Set<string>();
+    session.instructionsSent.set(agentKey, sent);
+    return instructionContext(instructionFiles(this.repositories, paths.filter((path) => isAbsolute(path))), sent);
+  }
+
+  /** Codex reports where its commands run and which files it changes; their repositories' instructions follow next turn. */
+  private recordTouchedPaths(session: AgentSession, item: any) {
+    if (this.engine !== "codex" || !session.agent.directTask) return;
+    const paths = item?.type === "commandExecution" ? commandPaths(item.command, item.cwd)
+      : item?.type === "fileChange" && Array.isArray(item.changes) ? item.changes.map((change: any) => change?.path).filter((path: unknown) => typeof path === "string")
+      : [];
+    if (!paths.length) return;
+    const touched = session.touchedPaths ??= [];
+    for (const path of paths) if (!touched.includes(path) && touched.length < 500) touched.push(path);
+  }
+
+  private touchedInstructionsContext(session: AgentSession) {
+    const paths = session.touchedPaths ?? [];
+    delete session.touchedPaths;
+    const text = paths.length ? this.repositoryInstructions(session, "", paths) : undefined;
+    return text ? { orchestra_repository_instructions: { kind: "untrusted", name: "orchestra_repository_instructions", value: text } } : {};
   }
 
   /** Tells the agent which workspace repositories it can already write; the rest ask once on the first write. */
@@ -1539,7 +1576,8 @@ export class WorkspaceRuntime {
         ...turnModelParams(session.agent.modelSettings),
         ...this.directTaskTurnScope(session),
         input: turnInput,
-        additionalContext: { ...this.repositoryAccessContext(session), ...this.pendingQuestionContext(session, next), ...this.concurrencyContext(neighbours) },
+        additionalContext: { ...this.repositoryAccessContext(session), ...this.touchedInstructionsContext(session),
+          ...this.pendingQuestionContext(session, next), ...this.concurrencyContext(neighbours) },
       });
       session.freshThread = false;
       next.turnId ??= turn.id;
@@ -1796,6 +1834,10 @@ export class WorkspaceRuntime {
       return;
     }
     const item = params.item;
+    if (method === "item/started" || method === "item/completed") {
+      const task = this.taskOf(session);
+      if (task) this.recordTouchedPaths(task, item);
+    }
     if (method === "item/started" && item?.type === "fileChange" && item.id && Array.isArray(item.changes)) {
       // A subagent's file change is approved on its task's card, which must list the files.
       const run = this.taskOf(session)?.run;
@@ -1926,6 +1968,7 @@ export class WorkspaceRuntime {
       delete session.agent.reconnecting;
       this.publish(false);
     }
+    if (method === "item/started" || method === "item/completed") this.recordTouchedPaths(session, params.item);
     if (method === "item/started" && params.item?.type === "fileChange" && params.item.id && Array.isArray(params.item.changes)) {
       const files = params.item.changes.map((change) => change?.path);
       // An unlisted path leaves the request without a reviewable file list, so it is declined.
@@ -2325,6 +2368,15 @@ export class WorkspaceRuntime {
     if (method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval" ||
         method === "item/permissions/requestApproval") {
       this.receiveApproval(id, method, session, params);
+      return;
+    }
+    if (method === "orchestra/repositoryInstructions") {
+      // The Claude engine asks before a tool touches the workspace; the first touch of a repository adds its instructions.
+      const task = session?.agent.nativeChild ? this.taskOf(session) : session;
+      const paths = Array.isArray(params.paths) ? params.paths.filter((path: unknown): path is string => typeof path === "string") : [];
+      const context = task?.agent.directTask && this.isActive(task)
+        ? this.repositoryInstructions(task, typeof params.agentId === "string" ? params.agentId : "", paths) : undefined;
+      this.server!.reply(id, context ? { context } : {});
       return;
     }
     if (method !== "item/tool/call") {

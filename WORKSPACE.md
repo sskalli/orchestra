@@ -7,12 +7,13 @@ Use Node.js 22.18 or newer. Run `npm ci`, then `npm link` to install the `orches
 ```bash
 orchestra codex  /path/to/git/project
 orchestra claude /path/to/git/project
+orchestra claude ~/dev ~/work
 orchestra codex:ID --project app=/path/to/app --project api=/path/to/api
 orchestra demo
 orchestra claude /path/to/git/project --desktop
 ```
 
-Each path is a workspace folder: a Git repository, a monorepo, or a plain folder holding several repositories. Folders may not be inside one another. `orchestra codex` uses a local Codex App Server and your ChatGPT sign-in. `orchestra claude` runs Claude Code sessions through the Claude Agent SDK with the sign-in from `claude auth login`, so usage counts against your Claude plan. Orchestra removes `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` from Claude sessions so they don't switch to API billing. Before starting, the launcher checks the sign-in and offers to run the login command. Worktrees and the changes view require a repository with a commit. The demo is a simulated workspace.
+Each path is a workspace folder: a Git repository, a monorepo, or a plain folder holding several repositories. Several paths become projects named after their folders. Folders may not be inside one another. `orchestra codex` uses a local Codex App Server and your ChatGPT sign-in. `orchestra claude` runs Claude Code sessions through the Claude Agent SDK with the sign-in from `claude auth login`, so usage counts against your Claude plan. Orchestra removes `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` from Claude sessions so they don't switch to API billing. Before starting, the launcher checks the sign-in and offers to run the login command. Worktrees and the changes view require a repository with a commit. The demo is a simulated workspace.
 
 Codex starts on port 4317 and Claude on 4327. If a port is taken, Orchestra uses the next free one and prints the address. Browser layout and drafts are kept per address, so a workspace that moves to another port starts with a default layout. The underlying server options still work: `npm run workspace -- --engine claude --live /path`, `--provider ID`, and `--project ID=/path`.
 
@@ -39,7 +40,7 @@ For a separately configured Codex provider, define it in Codex's configuration a
 
 ### Claude sessions
 
-Claude tasks load your Claude Code settings and the repository's `CLAUDE.md`, as `claude` does in a terminal. Claude reads every workspace folder without asking. Until a task may write somewhere, it asks before edits and before commands that aren't read-only. Once you allow a repository, Claude edits it directly and runs sandboxed commands without asking, from that moment on. Anything outside the allowed folders still comes to the chat for approval. Claude subagents appear as children of their task on the map. A task that starts background subagents keeps its turn open until they finish: it can end its reply, ask you a product question, and take your answers and messages right away while the subagents keep working. The composer shows how many subagents it is waiting for. Stopping the turn stops its subagents too. If Orchestra stops during a Claude turn, that turn is reported as interrupted after restart, because Claude Code runs as a child of the Orchestra server.
+Claude tasks load your Claude Code settings and the repository's `CLAUDE.md`, as `claude` does in a terminal. Claude reads every workspace folder without asking. A repository's `AGENTS.md` and `CLAUDE.md` reach the agent the first time it works in that repository, on Codex from the following turn, so a task in a folder of many checkouts reads only the ones it needs. Until a task may write somewhere, it asks before edits and before commands that aren't read-only. Once you allow a repository, Claude edits it directly and runs sandboxed commands without asking, from that moment on. Anything outside the allowed folders still comes to the chat for approval. Claude subagents appear as children of their task on the map. A task that starts background subagents keeps its turn open until they finish: it can end its reply, ask you a product question, and take your answers and messages right away while the subagents keep working. The composer shows how many subagents it is waiting for. Stopping the turn stops its subagents too. If Orchestra stops during a Claude turn, that turn is reported as interrupted after restart, because Claude Code runs as a child of the Orchestra server.
 
 ## Task flow
 

@@ -2,7 +2,7 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, shell, Tray } from "electron";
 import { spawn, spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isMode, serverArguments, signInStatus } from "../orchestra-launch.mjs";
 
@@ -86,16 +86,8 @@ async function askLaunch() {
   });
   if (canceled || !filePaths.length) return undefined;
   const mode = response === 0 ? "codex" : "claude";
-  if (filePaths.length === 1) return { mode, args: [filePaths[0]], cwd: filePaths[0] };
-  const used = new Set();
-  const args = filePaths.flatMap((path) => {
-    const base = basename(path).replace(/[^a-zA-Z0-9_-]/g, "-").replace(/^[^a-zA-Z0-9]+/, "") || "project";
-    let id = base;
-    for (let suffix = 2; used.has(id); suffix++) id = `${base}-${suffix}`;
-    used.add(id);
-    return ["--project", `${id}=${path}`];
-  });
-  return { mode, args, cwd: filePaths[0] };
+  // Several folders become projects named after their folders, as on the command line.
+  return { mode, args: filePaths, cwd: filePaths[0] };
 }
 
 /** An app started from the desktop menu gets a minimal PATH; read the login shell's so `codex` and `claude` are found. */

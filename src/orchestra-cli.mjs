@@ -10,8 +10,8 @@ import { isMode, serverArguments, signInStatus } from "./orchestra-launch.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const usage = `Usage:
-  orchestra codex  [path | --project ID=path ...]   Codex with your ChatGPT sign-in
-  orchestra claude [path | --project ID=path ...]   Claude Code with your Claude sign-in
+  orchestra codex  [path ... | --project ID=path ...] Codex with your ChatGPT sign-in
+  orchestra claude [path ... | --project ID=path ...] Claude Code with your Claude sign-in
   orchestra codex:<provider> [path ...]             Codex with a provider from ~/.codex/config.toml
   orchestra demo                                    Simulated workspace, no sign-in needed
 

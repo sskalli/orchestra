@@ -8,6 +8,7 @@ import type { CanUseTool, EffortLevel, HookCallback, ModelInfo, Options, Permiss
 import { z } from "zod";
 import type { Event, Id, ProviderServer } from "./app-server.ts";
 import { allowedHosts, explainApproval, toolCacheFolders } from "./workspace-permissions.ts";
+import { commandPaths } from "./workspace-repositories.ts";
 
 export const claudeProviderId = "claude-code";
 const toolServerName = "orchestra";
@@ -20,6 +21,8 @@ function claudeModel(model: unknown) {
 }
 
 const writeTools = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
+/** Tools whose use in a repository brings that repository's instructions into the agent's context. */
+const instructionTools = "Read|Edit|Write|MultiEdit|NotebookEdit|Glob|Grep|Bash";
 /** Tools that only read files, with the input field naming the file or folder they read. */
 const readTools: Readonly<Record<string, string>> = { Read: "file_path", Glob: "path", Grep: "path" };
 
@@ -500,6 +503,23 @@ export class ClaudeAppServer implements ProviderServer {
       if (run && toolUseId && typeof command === "string") run.toolCommands.set(toolUseId, command);
       return { continue: true };
     };
+    // The first time a tool works in a repository, Orchestra adds the repository's AGENTS.md and CLAUDE.md to the
+    // context of the agent that called it, so a task in a folder of many checkouts reads only the ones it works in.
+    const addInstructions: HookCallback = async (hook, _toolUseId, { signal }) => {
+      if (!run || run.finished || !("tool_input" in hook)) return { continue: true };
+      const input = (hook.tool_input ?? {}) as Record<string, unknown>;
+      const paths = [...[input.file_path, input.notebook_path, input.path].filter((path): path is string => typeof path === "string"),
+        ...(hook.tool_name === "Bash" ? commandPaths(input.command, hook.cwd) : [])];
+      if (!paths.length) return { continue: true };
+      try {
+        const response = await this.request("orchestra/repositoryInstructions",
+          { threadId: run.threadId, ...(typeof hook.agent_id === "string" ? { agentId: hook.agent_id } : {}), paths }, signal);
+        if (typeof response?.context === "string" && response.context) {
+          return { continue: true, hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: response.context } };
+        }
+      } catch {}
+      return { continue: true };
+    };
     // A finished command may have committed, pushed or added a worktree, so Orchestra checks Git during the turn.
     const commandFinished: HookCallback = async (_hook, toolUseId) => {
       if (run && !run.finished) {
@@ -529,7 +549,7 @@ export class ClaudeAppServer implements ProviderServer {
       // Load the user's Claude Code settings and CLAUDE.md, as the terminal does; the hook keeps planning turns from editing.
       settingSources: ["user", "project", "local"],
       hooks: {
-        PreToolUse: [{ matcher: "Bash", hooks: [recordFolder] },
+        PreToolUse: [{ matcher: "Bash", hooks: [recordFolder] }, { matcher: instructionTools, hooks: [addInstructions] },
           ...(implementation ? [] : [{ matcher: [...writeTools].join("|"), hooks: [askBeforeEdits] }])],
         PostToolUse: [{ matcher: "Bash", hooks: [commandFinished] }],
         PostToolUseFailure: [{ matcher: "Bash", hooks: [commandFinished] }],

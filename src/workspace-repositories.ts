@@ -1,6 +1,7 @@
 // The Git repositories inside the workspace's folders. A task reads all of them and writes one once the user allows it.
-import { existsSync, readdirSync, realpathSync } from "node:fs";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { gitCommonDirectory } from "./workspace-git-activity.ts";
 import type { WorkspaceProject } from "./workspace-projects.ts";
 
@@ -77,4 +78,70 @@ export function repositoryContaining(repositories: readonly WorkspaceRepository[
         (!best || repository.path.length > best.path.length)) best = repository;
   }
   return best;
+}
+
+/** Files a repository keeps its agent instructions in, at its root or in a subfolder such as a monorepo package. */
+const instructionFileNames = ["AGENTS.md", "CLAUDE.md"];
+const instructionFileLimit = 16_000;
+const instructionDeliveryLimit = 48_000;
+
+/** The folder a shell command runs in and the absolute paths it names, such as `cd /repo && …` or `cat ~/dev/app/x`. */
+export function commandPaths(command: unknown, cwd?: unknown): string[] {
+  const paths = typeof cwd === "string" && isAbsolute(cwd) ? [cwd] : [];
+  if (typeof command !== "string") return paths;
+  for (const match of command.matchAll(/(?:^|[\s"'=:(])((?:\/|~\/)[^\s"'`;|&<>()]+)/g)) {
+    paths.push(match[1].startsWith("~/") ? join(homedir(), match[1].slice(2)) : match[1]);
+  }
+  return paths;
+}
+
+/** The existing instruction files of the repositories these paths are in, from each repository's root down to the path. */
+export function instructionFiles(repositories: readonly WorkspaceRepository[], paths: readonly string[]) {
+  const files: { repository: WorkspaceRepository; file: string }[] = [];
+  for (const path of paths) {
+    const repository = repositoryContaining(repositories, path);
+    if (!repository) continue;
+    const real = realLocation(path);
+    const inside = insideFolder(repository.path, path) ? path : real;
+    let folder = statSync(real, { throwIfNoEntry: false })?.isDirectory() ? inside : dirname(inside);
+    const folders: string[] = [];
+    while (insideFolder(repository.path, folder)) {
+      folders.unshift(folder);
+      if (folder === repository.path) break;
+      folder = dirname(folder);
+    }
+    for (const candidate of folders) {
+      for (const name of instructionFileNames) {
+        const file = join(candidate, name);
+        if (!files.some((entry) => entry.file === file) && statSync(file, { throwIfNoEntry: false })?.isFile()) {
+          files.push({ repository, file });
+        }
+      }
+    }
+  }
+  return files;
+}
+
+/**
+ * The text of instruction files not sent yet, which are then marked sent. Each file and the whole delivery are capped
+ * so a large file cannot flood the conversation; the agent is told where to read the rest.
+ */
+export function instructionContext(files: readonly { repository: WorkspaceRepository; file: string }[], sent: Set<string>) {
+  const parts: string[] = [];
+  let length = 0;
+  for (const { repository, file } of files) {
+    if (sent.has(file)) continue;
+    let text: string;
+    try {
+      text = readFileSync(file, "utf8");
+    } catch {
+      continue;
+    }
+    if (length + Math.min(text.length, instructionFileLimit) > instructionDeliveryLimit) break;
+    sent.add(file);
+    const shown = text.length > instructionFileLimit ? `${text.slice(0, instructionFileLimit)}\n[Truncated: read ${file} for the rest.]` : text;
+    length += shown.length;
+    parts.push(`Instructions from ${file} (repository ${repository.id}). Follow them while you work in that repository.\n\n${shown.trim()}`);
+  }
+  return parts.length ? parts.join("\n\n---\n\n") : undefined;
 }
