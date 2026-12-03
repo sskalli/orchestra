@@ -6,6 +6,7 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
+import { ensureElectron } from "./desktop/install-electron.mjs";
 import { isMode, serverArguments, signInStatus } from "./orchestra-launch.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -43,12 +44,9 @@ async function ensureSignedIn(engine, provider) {
   }
 }
 
-function electronBinary() {
-  try {
-    return createRequire(import.meta.url)("electron");
-  } catch {
-    throw new Error("The desktop app needs Electron. Run `npm ci` in the Orchestra repository.");
-  }
+async function electronBinary() {
+  await ensureElectron();
+  return createRequire(import.meta.url)("electron");
 }
 
 /**
@@ -85,7 +83,7 @@ async function main() {
   const mode = isMode(launchArgs[0]) ? launchArgs.shift() : "codex";
   const { engine, provider, serverArgs } = serverArguments(mode, launchArgs);
   if (engine !== "demo" && !reopen) await ensureSignedIn(engine, provider);
-  const electron = desktop ? electronBinary() : undefined;
+  const electron = desktop ? await electronBinary() : undefined;
   const switches = desktop ? chromiumSwitches(electron) : [];
   const build = spawnSync(process.execPath, [join(root, "src/build-workspace.mjs")], { cwd: root, stdio: "inherit" });
   if (build.status !== 0) throw new Error("The workspace UI failed to build.");
