@@ -287,7 +287,6 @@ test("an unchanged source reports no files and unavailable sources report errors
   mkdirSync(join(fixture.path, "sub"));
   const nested = await diffSource({ projectId: "app", mode: "worktree", path: join(fixture.path, "sub"), base: fixture.base });
   assert.match(nested.error ?? "", /complete Git worktree/);
-  assert.deepEqual(await taskDiff("general"), { kind: "general" });
 });
 
 test("the runtime reports a task's checkouts and the worktrees it creates as diff sources", async (t) => {
@@ -321,13 +320,15 @@ test("the runtime reports a task's checkouts and the worktrees it creates as dif
     close: async () => {},
   };
 
-  const general = await runtime.command({ type: "createTask", name: "Chat", projectIds: [] }) as string;
-  assert.equal(runtime.diffSources(general), "general");
+  const readOnly = await runtime.command({ type: "createTask", name: "Chat" }) as string;
+  assert.deepEqual(runtime.diffSources(readOnly), [], "a task that may write nowhere has no changes to show");
   assert.equal(runtime.diffSources("missing"), undefined);
 
-  const agentId = await runtime.command({ type: "createTask", name: "Edit", projectIds: ["api", "ui"] }) as string;
+  const agentId = await runtime.command({ type: "createTask", name: "Edit" }) as string;
   assert.deepEqual(runtime.diffSources(agentId), []);
   const task = internal.sessions.get(agentId);
+  // The repositories the user allowed the task to write.
+  task.agent.directTask.projectIds = ["api", "ui"];
   // An edit that was already in the checkout before the task's first turn is not the task's change.
   writeFileSync(join(ui.path, "index.mjs"), "export default 'already there';\n");
   await runtime.command({ type: "send", agentId, text: "Plan the edit." });

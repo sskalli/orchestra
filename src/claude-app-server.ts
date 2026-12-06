@@ -8,6 +8,7 @@ import type { CanUseTool, EffortLevel, HookCallback, ModelInfo, Options, Permiss
 import { z } from "zod";
 import type { Event, Id, ProviderServer } from "./app-server.ts";
 import { allowedHosts, explainApproval, toolCacheFolders } from "./workspace-permissions.ts";
+import { commandPaths } from "./workspace-repositories.ts";
 
 export const claudeProviderId = "claude-code";
 const toolServerName = "orchestra";
@@ -20,6 +21,8 @@ function claudeModel(model: unknown) {
 }
 
 const writeTools = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
+/** Tools whose use in a repository brings that repository's instructions into the agent's context. */
+const instructionTools = "Read|Edit|Write|MultiEdit|NotebookEdit|Glob|Grep|Bash";
 /** Tools that only read files, with the input field naming the file or folder they read. */
 const readTools: Readonly<Record<string, string>> = { Read: "file_path", Glob: "path", Grep: "path" };
 
@@ -68,8 +71,10 @@ type Run = {
   finished: boolean;
   /** Claude ended its response while background subagents still run; the query stays open so they keep running. */
   waiting: boolean;
-  /** The turn may write its repositories (a repository task), not a read-only general chat. */
+  /** The turn may write somewhere, so sandboxed commands run without asking; a grant during the turn turns it on. */
   writeTurn: boolean;
+  /** Folders the turn's file tools may write, including those the user allowed during the turn. */
+  writable: string[];
   /** The folder each tool call runs in, by tool use ID, as Claude Code reports it to hooks. */
   toolFolders: Map<string, string>;
   /** Shell commands running now, by tool use ID; a network request names the command when only one runs. */
@@ -122,6 +127,18 @@ function zodShape(schema: JsonSchema) {
 export function sessionGrants(suggestions: PermissionUpdate[] | undefined): PermissionUpdate[] {
   return (suggestions ?? []).filter((update) => update.type === "addRules" || update.type === "addDirectories")
     .map((update) => ({ ...update, destination: "session" as const }));
+}
+
+/**
+ * Lets the rest of the session write folders the user allowed during a turn: an Edit allow rule, which Claude Code also
+ * adds to the folders sandboxed commands may write, and the folders as working directories for its file tools.
+ */
+export function folderGrants(roots: string[]): PermissionUpdate[] {
+  if (!roots.length) return [];
+  return [
+    { type: "addRules", rules: roots.map((root) => ({ toolName: "Edit", ruleContent: `/${root}/**` })), behavior: "allow", destination: "session" },
+    { type: "addDirectories", directories: roots, destination: "session" },
+  ];
 }
 
 /** Sends edits back to Orchestra for approval in planning turns, even when a settings rule would allow them. */
@@ -467,8 +484,7 @@ export class ClaudeAppServer implements ProviderServer {
     if (params.model !== undefined) config.model = claudeModel(params.model);
     if (params.effort !== undefined) config.effort = effortLevels.has(params.effort) ? params.effort : undefined;
     const implementation = params.sandboxPolicy?.type === "workspaceWrite";
-    const roots: string[] = Array.isArray(params.runtimeWorkspaceRoots) ? params.runtimeWorkspaceRoots : config.roots;
-    // Writable roots can add folders beyond the repositories, such as their Git data or folders the user allowed.
+    // The repositories and other folders the user allowed the task to write, with the repositories' Git data.
     const writable: string[] = implementation && Array.isArray(params.sandboxPolicy?.writableRoots) ? params.sandboxPolicy.writableRoots : [];
     const cwd: string = params.cwd ?? config.cwd;
     const input = new InputQueue();
@@ -487,6 +503,23 @@ export class ClaudeAppServer implements ProviderServer {
       if (run && toolUseId && typeof command === "string") run.toolCommands.set(toolUseId, command);
       return { continue: true };
     };
+    // The first time a tool works in a repository, Orchestra adds the repository's AGENTS.md and CLAUDE.md to the
+    // context of the agent that called it, so a task in a folder of many checkouts reads only the ones it works in.
+    const addInstructions: HookCallback = async (hook, _toolUseId, { signal }) => {
+      if (!run || run.finished || !("tool_input" in hook)) return { continue: true };
+      const input = (hook.tool_input ?? {}) as Record<string, unknown>;
+      const paths = [...[input.file_path, input.notebook_path, input.path].filter((path): path is string => typeof path === "string"),
+        ...(hook.tool_name === "Bash" ? commandPaths(input.command, hook.cwd) : [])];
+      if (!paths.length) return { continue: true };
+      try {
+        const response = await this.request("orchestra/repositoryInstructions",
+          { threadId: run.threadId, ...(typeof hook.agent_id === "string" ? { agentId: hook.agent_id } : {}), paths }, signal);
+        if (typeof response?.context === "string" && response.context) {
+          return { continue: true, hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: response.context } };
+        }
+      } catch {}
+      return { continue: true };
+    };
     // A finished command may have committed, pushed or added a worktree, so Orchestra checks Git during the turn.
     const commandFinished: HookCallback = async (_hook, toolUseId) => {
       if (run && !run.finished) {
@@ -500,7 +533,9 @@ export class ClaudeAppServer implements ProviderServer {
     };
     const options: Options = {
       cwd,
-      additionalDirectories: [...new Set([...roots, ...writable])].filter((root) => root !== cwd),
+      // Only folders the task may write: Claude Code accepts edits in its working directories and lets sandboxed
+      // commands write them. Workspace folders are read through the permission handler instead.
+      additionalDirectories: [...new Set(writable)].filter((root) => root !== cwd),
       ...(thread.started ? { resume: session, ...(thread.resumeAt ? { resumeSessionAt: thread.resumeAt } : {}) } : { sessionId: session }),
       systemPrompt: { type: "preset", preset: "claude_code", append: config.instructions + backgroundSubagentInstructions },
       ...(config.model ? { model: config.model } : {}),
@@ -514,15 +549,15 @@ export class ClaudeAppServer implements ProviderServer {
       // Load the user's Claude Code settings and CLAUDE.md, as the terminal does; the hook keeps planning turns from editing.
       settingSources: ["user", "project", "local"],
       hooks: {
-        PreToolUse: [{ matcher: "Bash", hooks: [recordFolder] },
+        PreToolUse: [{ matcher: "Bash", hooks: [recordFolder] }, { matcher: instructionTools, hooks: [addInstructions] },
           ...(implementation ? [] : [{ matcher: [...writeTools].join("|"), hooks: [askBeforeEdits] }])],
         PostToolUse: [{ matcher: "Bash", hooks: [commandFinished] }],
         PostToolUseFailure: [{ matcher: "Bash", hooks: [commandFinished] }],
       },
       sandbox: {
         enabled: true, failIfUnavailable: true, autoAllowBashIfSandboxed: implementation, allowUnsandboxedCommands: true,
-        // Repository tasks may reach their Git remotes and package registries, and write tool caches such as ~/.npm.
-        ...(implementation ? { network: { allowedDomains: allowedHosts(roots) }, filesystem: { allowWrite: toolCacheFolders() } } : {}),
+        // A task that may write reaches those repositories' Git remotes and the package registries, and writes tool caches such as ~/.npm.
+        ...(implementation ? { network: { allowedDomains: allowedHosts(writable) }, filesystem: { allowWrite: toolCacheFolders() } } : {}),
       },
       ...(process.env.CLAUDE_BIN ? { pathToClaudeCodeExecutable: process.env.CLAUDE_BIN } : {}),
       abortController: abort,
@@ -534,7 +569,7 @@ export class ClaudeAppServer implements ProviderServer {
       threadId: thread.id, turn, query: this.query({ prompt: input, options }), input, abort,
       unanswered: new Set([first.uuid!]), interrupted: false, streamItems: new Map(), blockItems: new Map(),
       children: new Map(), requests: new Set(), finished: false, waiting: false,
-      writeTurn: implementation, toolFolders: new Map(), toolCommands: new Map(), agentNames: new Map(),
+      writeTurn: implementation, writable: [...writable], toolFolders: new Map(), toolCommands: new Map(), agentNames: new Map(),
     };
     this.runs.set(thread.id, active);
     thread.turns = [...thread.turns.slice(-7), turn];
@@ -579,11 +614,19 @@ export class ClaudeAppServer implements ProviderServer {
           this.readableRoots.some((root) => insideRoot(root, realOrResolved(readPath)))) {
         return { behavior: "allow", updatedInput: input };
       }
-      // A repository task may write its repositories, and the sandbox keeps a command to those folders and its allowed
-      // hosts, so a sandboxed command runs even when Claude Code cannot analyse it (variables, loops, inline scripts).
+      // A task that may write keeps a command to its writable folders and allowed hosts through the sandbox, so a
+      // sandboxed command runs even when Claude Code cannot analyse it (variables, loops, inline scripts).
       if (toolName === "Bash" && run.writeTurn && input.dangerouslyDisableSandbox !== true) return { behavior: "allow", updatedInput: input };
+      const editedPath = writeTools.has(toolName)
+        ? (typeof input.file_path === "string" ? input.file_path : typeof input.notebook_path === "string" ? input.notebook_path : undefined) : undefined;
+      // A folder the user allowed earlier in this turn, which the turn's settings did not include yet.
+      if (editedPath && isAbsolute(editedPath) && !editedPath.includes("\0") &&
+          run.writable.some((root) => insideRoot(realOrResolved(root), realOrResolved(editedPath)))) {
+        return { behavior: "allow", updatedInput: input };
+      }
       const grants = sessionGrants(options.suggestions);
-      const decisions = ["accept", ...(grants.length ? ["acceptForSession"] : []), "decline"];
+      // Orchestra can allow the folders of a write or the repository a command runs in for the rest of the task.
+      const decisions = ["accept", ...(grants.length || writeTools.has(toolName) || toolName === "Bash" ? ["acceptForSession"] : []), "decline"];
       const itemId = randomUUID();
       const base = { threadId, turnId: run.turn.id, itemId, startedAtMs: Date.now() };
       // A background agent's request goes to the task's own approval card, naming the agent.
@@ -611,19 +654,25 @@ export class ClaudeAppServer implements ProviderServer {
         params = { ...base, command, cwd, summary, reason, ...(requestedBy !== undefined ? { requestedBy: requestedBy || "Background agent" } : {}),
           ...(host ? { networkApprovalContext: { host } } : {}), availableDecisions: decisions };
       }
-      let response: { decision?: unknown };
+      let response: { decision?: unknown; writableRoots?: unknown };
       try {
         response = await this.request(method, params, options.signal);
       } catch {
         return { behavior: "deny", message: "The approval request was withdrawn." };
       }
-      return this.permissionResult(response?.decision, input, grants);
+      const roots = response?.decision === "acceptForSession" && Array.isArray(response.writableRoots)
+        ? response.writableRoots.filter((root): root is string => typeof root === "string" && isAbsolute(root)) : [];
+      if (roots.length && !run.finished) {
+        run.writable.push(...roots);
+        run.writeTurn = true;
+      }
+      return this.permissionResult(response?.decision, input, [...grants, ...folderGrants(roots)]);
     };
   }
 
   private permissionResult(decision: unknown, input: Record<string, unknown>, grants: PermissionUpdate[]): PermissionResult {
     if (decision === "accept") return { behavior: "allow", updatedInput: input };
-    if (decision === "acceptForSession" && grants.length) return { behavior: "allow", updatedInput: input, updatedPermissions: grants };
+    if (decision === "acceptForSession") return { behavior: "allow", updatedInput: input, ...(grants.length ? { updatedPermissions: grants } : {}) };
     if (decision === "cancel") return { behavior: "deny", message: "The user declined this request and stopped the turn.", interrupt: true };
     return { behavior: "deny", message: "The user declined this request." };
   }

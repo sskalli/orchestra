@@ -5,9 +5,19 @@ type FilterableAgent = { id: string; parentId?: string; projectId?: string; dire
 
 export const workspaceFilter: ProjectFilter = { mode: "workspace" };
 
-/** The repositories a task works in. Subagents carry the project their parent assigned them. */
+/**
+ * The repositories a task may write, which include those found inside a plain workspace folder, named
+ * `<folder ID>/<path>`. Subagents of tasks saved with selected repositories carry their parent's project.
+ */
 export function agentProjectIds(agent: FilterableAgent): string[] {
   return agent.directTask ? agent.directTask.projectIds : agent.projectId ? [agent.projectId] : [];
+}
+
+/** A repository belongs to the workspace folder with its ID, or to the plain folder it was found in. */
+function inProject(repositoryId: string, projectIds: ReadonlySet<string>) {
+  if (projectIds.has(repositoryId)) return true;
+  for (const id of projectIds) if (repositoryId.startsWith(id + "/")) return true;
+  return false;
 }
 
 /**
@@ -50,7 +60,9 @@ export function filterAgentsByProject<T extends FilterableAgent>(agents: readonl
     }
     return root.id;
   };
-  const visibleRoots = new Set(agents.filter((agent) => agentProjectIds(agent).some((id) => checked.has(id))).map(rootOf));
+  // A task that writes no repository yet reads the whole workspace, so it shows under every project.
+  const visibleRoots = new Set(agents.filter((agent) => (checked.size > 0 && agent.directTask && !agent.directTask.projectIds.length) ||
+    agentProjectIds(agent).some((id) => inProject(id, checked))).map(rootOf));
   return agents.filter((agent) => visibleRoots.has(rootOf(agent)));
 }
 

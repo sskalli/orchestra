@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { realpathSync } from "node:fs";
-import { basename, resolve } from "node:path";
+import { realpathSync, statSync } from "node:fs";
+import { basename, isAbsolute, relative, resolve, sep } from "node:path";
 
 export type WorkspaceProject = { id: string; path: string };
 
@@ -11,8 +11,20 @@ export function resolveProjects(projects: WorkspaceProject[]): WorkspaceProject[
   const gitPath = (cwd: string, arg: string) => realpathSync(resolve(cwd, execFileSync("git", ["rev-parse", arg], {
     cwd, env, encoding: "utf8",
   }).trim()));
-  return projects.map(({ id, path }) => {
-    const checkout = gitPath(resolve(path), "--show-toplevel");
+  const inside = (folder: string, path: string) => {
+    const offset = relative(folder, path);
+    return offset === "" || (offset !== ".." && !offset.startsWith(".." + sep) && !isAbsolute(offset));
+  };
+  const resolved = projects.map(({ id, path }) => {
+    const folder = resolve(path);
+    if (!statSync(folder, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`Project '${id}' is not a folder: ${folder}`);
+    let checkout: string;
+    try {
+      checkout = gitPath(folder, "--show-toplevel");
+    } catch {
+      // A plain folder, such as one holding several checkouts: its repositories are found inside it.
+      return { id, path: realpathSync(folder) };
+    }
     const repository = gitPath(checkout, "--git-common-dir");
     const existingId = repositories.get(repository);
     if (existingId !== undefined) {
@@ -20,7 +32,12 @@ export function resolveProjects(projects: WorkspaceProject[]): WorkspaceProject[
     }
     repositories.set(repository, id);
     return { id, path: checkout };
-  }).sort((a, b) => a.id.localeCompare(b.id));
+  });
+  for (const project of resolved) {
+    const outer = resolved.find((other) => other !== project && inside(other.path, project.path));
+    if (outer) throw new Error(`Project '${project.id}' is inside project '${outer.id}'. Configure only the outer folder.`);
+  }
+  return resolved.sort((a, b) => a.id.localeCompare(b.id));
 }
 
 export function defaultProject(path: string): WorkspaceProject {

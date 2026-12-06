@@ -67,13 +67,11 @@ test("Codex skills come from skills/list and a typed /skill message carries its 
   assert.equal(runtime.snapshot().provider.state, "ready", runtime.snapshot().provider.message);
   assert.deepEqual(await runtime.skills(), [{ name: "release-notes", description: "Draft release notes", path: "/skills/release-notes/SKILL.md" }]);
   const trace = () => readFileSync(tracePath, "utf8").trim().split("\n").map((line) => JSON.parse(line));
-  const projectId = runtime.snapshot().projects[0].id;
   const listCalls = () => trace().filter(({ method }) => method === "skills/list").map(({ params }) => params);
-  assert.deepEqual(listCalls(), [{ cwds: [tmpdir()] }], "only the general scope is listed at startup");
-  await assert.rejects(runtime.skills(["missing"]), /Unknown repository/);
+  const workspace = { cwds: [runtime.snapshot().project.path] };
+  assert.deepEqual(listCalls(), [workspace], "the workspace's skills are listed once");
 
-  // Nobody opened the menu for this repository, so the first "/skill" message loads that scope's list.
-  const taskId = String(await runtime.command({ type: "createTask", name: "Skills", projectIds: [projectId] }));
+  const taskId = String(await runtime.command({ type: "createTask", name: "Skills" }));
   const replies = () => runtime.snapshot().agents.find(({ id }) => id === taskId)!.messages.filter(({ text }) => text === "Received the answer.").length;
   const waitForReplies = async (count: number) => {
     const deadline = Date.now() + 5_000;
@@ -84,12 +82,9 @@ test("Codex skills come from skills/list and a typed /skill message carries its 
   };
   await runtime.command({ type: "send", agentId: taskId, text: "/release-notes v2.1" });
   await waitForReplies(1);
-  assert.deepEqual(listCalls(), [{ cwds: [tmpdir()] }, { cwds: [runtime.snapshot().project.path] }],
-    "a repository task lists skills from its repository");
   await runtime.command({ type: "send", agentId: taskId, text: "Use /release-notes later" });
   await waitForReplies(2);
-  await runtime.skills([projectId, projectId]);
-  assert.equal(listCalls().length, 2, "duplicate repository IDs share the cached list, and plain messages list nothing");
+  assert.deepEqual(listCalls(), [workspace], "tasks share the cached list, and plain messages list nothing");
   const inputs = trace().filter(({ method }) => method === "turn/start").map(({ params }) => params.input);
   assert.deepEqual(inputs[0], [
     { type: "text", text: "/release-notes v2.1", text_elements: [] },
@@ -128,7 +123,7 @@ test("Claude skills come from a prompt-less Claude Code query and hide session c
   await runtime.skills();
   assert.equal(queries.length, 1, "the list is cached");
   const [{ options, closed }] = queries;
-  assert.equal(options.cwd, tmpdir());
+  assert.equal(options.cwd, tmpdir(), "Claude Code loads project skills only from its working folder, which is each task's own");
   assert.deepEqual(options.settingSources, ["user", "project", "local"]);
   assert.equal(options.abortController.signal.aborted, true, "the listing process is stopped");
   assert.equal(options.env.ANTHROPIC_API_KEY, undefined);
@@ -142,10 +137,10 @@ test("the demo workspace offers sample skills", async () => {
   await runtime.close();
 });
 
-test("skill lists are cached per repository set, in any order, and the cache is bounded", async (t) => {
+test("skills are listed once for the workspace", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "orchestra-skill-scopes-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const projects = Array.from({ length: 20 }, (_, index) => ({ id: `repo-${String(index).padStart(2, "0")}`, path: join(root, `repo-${index}`) }));
+  const projects = [{ id: "api", path: join(root, "api") }, { id: "web", path: join(root, "web") }];
   const calls: string[][] = [];
   const server = {
     call: async (method: string, params: any) => {
@@ -158,16 +153,10 @@ test("skill lists are cached per repository set, in any order, and the cache is 
     calls.length = 0;
     const runtime = new WorkspaceRuntime({ cwd: root, projects, engine }) as any;
     runtime.server = server;
-    await runtime.skills(["repo-02", "repo-01"]);
-    await runtime.skills(["repo-01", "repo-02", "repo-01"]);
-    if (engine === "codex") {
-      assert.deepEqual(calls, [[projects[1].path, projects[2].path]], "Codex lists every repository, keyed by the sorted set");
-    } else {
-      // Claude Code loads project skills only from its working directory, the task's first repository.
-      assert.deepEqual(calls, [[projects[2].path], [projects[1].path]]);
-    }
-    for (const { id } of projects) await runtime.skills([id]);
-    assert.equal(runtime.skillCatalogs.size, 16);
+    await runtime.skills();
+    await runtime.skills();
+    assert.deepEqual(calls, engine === "codex" ? [[projects[0].path, projects[1].path]] : [[tmpdir()]],
+      `${engine}: one list serves every task`);
     await runtime.close();
   }
 });

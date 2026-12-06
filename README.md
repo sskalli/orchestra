@@ -19,6 +19,7 @@ orchestra claude ~/dev/app                  # Claude Code with your Claude sign-
 orchestra codex:myprovider ~/dev/app        # Codex with a provider from ~/.codex/config.toml
 orchestra claude --project app=~/dev/app --project api=~/dev/api
 orchestra demo                              # sample tasks, no sign-in needed
+orchestra claude ~/dev/app --desktop        # the same workspace in the desktop app
 ```
 
 Without a path, Orchestra opens the Git repository in the current directory. Each launch checks the sign-in first and offers to run `codex login` or `claude auth login` for you. Codex is found on your `PATH` or in the ChatGPT desktop app, so `CODEX_BIN` is only needed for other locations.

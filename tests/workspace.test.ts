@@ -159,3 +159,13 @@ test("only one server can reserve the same saved workspace", () => {
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("the launcher turns several folders into projects named after them", async () => {
+  const { serverArguments } = await import("../src/orchestra-launch.mjs");
+  assert.deepEqual(serverArguments("claude", ["/home/me/dev"]).serverArgs, ["--engine", "claude", "--live", "/home/me/dev"]);
+  assert.deepEqual(serverArguments("codex", ["/home/me/dev", "/srv/work", "/other/dev", "--desktop"]).serverArgs, [
+    "--engine", "codex", "--project", "dev=/home/me/dev", "--project", "work=/srv/work", "--project", "dev-2=/other/dev", "--desktop",
+  ]);
+  assert.deepEqual(parseWorkspaceArgs(serverArguments("claude", ["/a/x y", "/b/z"]).serverArgs).projects,
+    [{ id: "x-y", path: "/a/x y" }, { id: "z", path: "/b/z" }]);
+});

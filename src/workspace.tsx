@@ -9,7 +9,7 @@ import { restoredDraft } from "./workspace-chat-recovery.ts";
 import { WorkspaceInbox } from "./workspace-inbox.tsx";
 import type { InboxEvent } from "./workspace-inbox.tsx";
 import { watchEventStream } from "./workspace-event-stream.ts";
-import { clearFlightLog, recordFlightLog, unreadInbox } from "./workspace-flight-log.ts";
+import { clearFlightLog, latestUnseenAlert, recordFlightLog, unreadInbox } from "./workspace-flight-log.ts";
 import { nodePositions, workspacePreferences } from "./workspace-preferences.ts";
 import { useDockResizing } from "./use-dock-resizing.tsx";
 import { TaskLifecycleDialog } from "./workspace-task-dialogs.tsx";
@@ -21,6 +21,18 @@ import { createTask, send } from "./workspace-commands.ts";
 import { filterAgentsByProject, isProjectChecked, normalizeProjectFilter, projectFilterLabel, toggleProject, workspaceFilter } from "./workspace-project-filter.ts";
 import type { ProjectFilter } from "./workspace-project-filter.ts";
 import "./workspace.css";
+
+type DesktopAlert = NonNullable<ReturnType<typeof latestUnseenAlert>>;
+
+declare global {
+  interface Window {
+    /** Present only in the Orchestra desktop app. */
+    orchestraDesktop?: {
+      setAttention(count: number, latest?: DesktopAlert): void;
+      onOpenAgent(callback: (agentId: string, messageId?: string) => void): () => void;
+    };
+  }
+}
 
 type Snapshot = ReturnType<WorkspaceRuntime["snapshot"]>;
 type UsageTotals = NonNullable<Snapshot["usage"]>["total"];
@@ -396,6 +408,14 @@ function WorkspaceView({ snapshot, connected, mode, signals }: { snapshot: Snaps
     const link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
     if (link && link.getAttribute("href") !== icon) link.setAttribute("href", icon);
   }, [icon]);
+  // The desktop app mirrors unseen alerts in its badge and tray, and notifies new ones.
+  const latestAlert = latestUnseenAlert(flightLog, inboxReadSequence, inboxAcknowledged, rootOf);
+  const latestAlertKey = JSON.stringify(latestAlert ?? null);
+  useEffect(() => {
+    window.orchestraDesktop?.setAttention(unseen.alerts, JSON.parse(latestAlertKey) ?? undefined);
+  }, [unseen.alerts, latestAlertKey]);
+  // select only sets state, so the first render's copy stays valid.
+  useEffect(() => window.orchestraDesktop?.onOpenAgent((agentId, messageId) => select(agentId, messageId)), []);
   // A chat left open in a background tab has not been seen, so it acknowledges nothing until the page is shown.
   const pageVisible = usePageVisible();
   const selectedRoot = chatOpen && selectedId && pageVisible ? rootOf(selectedId) : undefined;
@@ -462,9 +482,8 @@ function WorkspaceView({ snapshot, connected, mode, signals }: { snapshot: Snaps
 
   const canvasAgents = filterAgentsByProject(agents.filter((agent) => !agent.archivedAt), projectFilter).map((agent) => ({
     ...agent,
-    projectLabel: snapshot.projects.length > 1
-      ? agent.directTask?.projectIds.join(", ") || agent.projectId
-      : undefined,
+    // A task reads the whole workspace, so only a subagent of a task saved with selected repositories shows one.
+    projectLabel: snapshot.projects.length > 1 && !agent.directTask ? agent.projectId : undefined,
   }));
   const archivedAgents = agents.filter((agent) => agent.archivedAt);
 
@@ -504,11 +523,6 @@ function WorkspaceView({ snapshot, connected, mode, signals }: { snapshot: Snaps
   }
 
   function renderChat(agent: Agent) {
-    const repositories = agent.directTask?.projectIds.map((id) => ({
-      id,
-      path: snapshot.projects.find((project) => project.id === id)?.path,
-    }));
-
     async function submit(type: "send" | "steer", value: string) {
       const revision = draftRevisions.current[agent.id] ?? 0;
       await send({ type, agentId: agent.id, text: value });
@@ -518,13 +532,6 @@ function WorkspaceView({ snapshot, connected, mode, signals }: { snapshot: Snaps
           ? { ...current, [agent.id]: "" } : current);
       }
     }
-
-    const settings = agent.modelSettings;
-    const model = settings?.reportedModel ?? settings?.requestedModel;
-    const effort = settings?.reportedEffort;
-    const modelLabel = [model, effort && `${effort} effort`].filter(Boolean).join(" · ");
-
-    const usage = snapshot.usage ? usageLabel(snapshot.usage.byAgent[agent.id], "Tokens") : undefined;
 
     return <WorkspaceChat
       key={agent.id}
@@ -541,12 +548,9 @@ function WorkspaceView({ snapshot, connected, mode, signals }: { snapshot: Snaps
         ? (requestId, decision) => send({ type: "resolveCommandApproval", agentId: agent.id, requestId, decision })
         : undefined}
       projectLabel={agent.nativeChild && snapshot.projects.length > 1 ? agent.projectId : undefined}
-      repositoryScope={repositories?.length ? repositories : undefined}
-      modelLabel={modelLabel}
       modelPicker={agent.nativeChild || agent.archivedAt !== undefined ? undefined : <ModelPicker settings={agent.modelSettings}
         busy={agent.status === "working" || Boolean(agent.canCancel)} disabled={Boolean(agent.lifecycleBusy)}
         onChange={(change) => send({ type: "setModel", agentId: agent.id, ...change })} />}
-      usageLabel={usage}
       draft={drafts[agent.id] ?? ""}
       composerHeight={composerSizes.agent}
       onComposerHeightChange={(height) => {
@@ -671,7 +675,6 @@ function WorkspaceView({ snapshot, connected, mode, signals }: { snapshot: Snaps
               return <article key={agent.id}>
                 <button type="button" onClick={() => { select(agent.id); setArchiveOpen(false); }}>{agentAppearance(agent).displayName}</button>
                 {parent && <small>Parent: {agentAppearance(parent).displayName}</small>}
-                {agent.directTask?.projectIds.length ? <small>Repositories: {agent.directTask.projectIds.join(", ")}</small> : null}
                 <small>Archived {new Date(agent.archivedAt!).toLocaleString()}</small>
                 {!agent.nativeChild && <div><button type="button" disabled={!connected || agent.lifecycleBusy} onClick={() => requestLifecycle("restore", agent.id)}>Restore</button>
                   <button type="button" disabled={!connected || agent.lifecycleBusy} onClick={() => requestLifecycle("delete", agent.id)}>Delete permanently…</button></div>}
@@ -694,7 +697,7 @@ function WorkspaceView({ snapshot, connected, mode, signals }: { snapshot: Snaps
           }}>
           <div className="sw-dock-inner">
             <div className="sw-conversation" hidden={newTaskOpen}>{dockAgent && renderChat(dockAgent)}</div>
-            <NewSessionComposer open={newTaskOpen} blocked={blocked} projects={snapshot.projects}
+            <NewSessionComposer open={newTaskOpen} blocked={blocked}
               onCancel={dismissNewTask} onCreate={createTask}
               onSend={(agentId, text) => send({ type: "send", agentId, text })}
               onStarted={setNewTaskId} />

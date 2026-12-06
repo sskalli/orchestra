@@ -101,3 +101,21 @@ export function unreadInbox(log: FlightLog, readSequence: number, acknowledged: 
   }
   return { unread, alerts: alertedRoots.size };
 }
+
+/** The newest unseen failure or request, which the desktop app turns into a notification. */
+export function latestUnseenAlert(log: FlightLog, readSequence: number, acknowledged: Readonly<Record<string, number>>,
+  rootOf: (agentId: string) => string | undefined) {
+  let latest: FlightLogEntry | undefined;
+  for (const entry of log.entries) {
+    const root = rootOf(entry.event.agentId);
+    if (!root || entry.sequence <= readSequence || entry.sequence <= (acknowledged[root] ?? 0)) continue;
+    if ((entry.event.tone === "attention" || entry.event.tone === "error") && (!latest || entry.sequence > latest.sequence)) latest = entry;
+  }
+  return latest && {
+    id: String(latest.sequence),
+    agentId: latest.event.agentId,
+    messageId: latest.event.messageId,
+    title: latest.event.agentName,
+    body: latest.event.status,
+  };
+}

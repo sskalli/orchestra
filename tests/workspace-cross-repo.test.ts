@@ -83,14 +83,18 @@ function providerFixture(runtime: WorkspaceRuntime) {
   const complete = (session: any) => internal.onEvent({ method: "turn/completed", params: {
     threadId: session.threadId, turn: { id: session.run.turn.id, status: "completed" },
   } });
-  return { internal, requests, call, complete };
+  // A task saved with these repositories selected, or one the user already allowed to write them.
+  const grant = (agentId: string, ...repositories: string[]) => {
+    internal.sessions.get(agentId).agent.directTask.projectIds = repositories;
+  };
+  return { internal, requests, call, complete, grant };
 }
 
-test("a direct task without repositories starts in a single read-only thread", async (t) => {
+test("a new task reads the whole workspace from its own folder and starts read-only", async (t) => {
   const fixture = crossRepoFixture(t);
   if (!fixture) return;
-  const { runtime, internal, requests, call, complete } = fixture;
-  const agentId = await runtime.command({ type: "createTask", name: "Dinner ideas", projectIds: [] });
+  const { runtime, internal, requests, call, complete, projects } = fixture;
+  const agentId = await runtime.command({ type: "createTask", name: "Dinner ideas" });
   assert.equal(typeof agentId, "string");
   const task = internal.sessions.get(agentId);
   assert.deepEqual(task.agent.directTask.projectIds, []);
@@ -98,7 +102,14 @@ test("a direct task without repositories starts in a single read-only thread", a
   const started = requests.findLast(({ method }) => method === "turn/start")?.params;
   assert.equal(started.threadId, task.threadId);
   assert.equal(started.sandboxPolicy.type, "readOnly");
+  assert.equal(started.sandboxPolicy.networkAccess, false, "a task that may write nowhere stays offline");
   assert.equal(started.approvalPolicy, "on-request");
+  assert.equal(started.cwd, task.agent.directTask.folder, "the task runs in its own folder, outside the workspace");
+  assert.ok(projects.every(({ path }) => !started.cwd.startsWith(path)));
+  assert.deepEqual([...started.runtimeWorkspaceRoots].sort(), projects.map(({ path }) => path).sort(), "every workspace folder is readable");
+  const access = JSON.parse(started.additionalContext.orchestra_repository_access.value);
+  assert.deepEqual(access.repositories.map(({ id, writable }: { id: string; writable: boolean }) => [id, writable]).sort(),
+    [["api", false], ["other", false], ["ui", false]], "the agent is told which repositories it can write");
   assert.equal((await call(task, "request_implementation", { summary: "Write a recipe." })).success, false,
     "the removed implementation tool is refused for threads that still list it");
   complete(task);
@@ -108,10 +119,12 @@ test("a direct task without repositories starts in a single read-only thread", a
 test("native Codex permission requests become one-time decisions in the task chat", async (t) => {
   const fixture = crossRepoFixture(t);
   if (!fixture) return;
-  const { runtime, internal, projects, requests, call, complete } = fixture;
+  const { runtime, internal, projects, requests, call, complete, grant } = fixture;
   const [api, other] = projects;
-  const agentId = String(await runtime.command({ type: "createTask", name: "Verify API", projectIds: ["api"] }));
-  const unrelatedId = String(await runtime.command({ type: "createTask", name: "Read the API", projectIds: ["api"] }));
+  const agentId = String(await runtime.command({ type: "createTask", name: "Verify API" }));
+  const unrelatedId = String(await runtime.command({ type: "createTask", name: "Read the API" }));
+  grant(agentId, "api");
+  grant(unrelatedId, "api");
   const task = internal.sessions.get(agentId);
   const replies = new Map<string, unknown[]>();
   const originalReply = internal.server.reply;
@@ -169,13 +182,25 @@ test("native Codex permission requests become one-time decisions in the task cha
   assert.equal(fileApproval.commandApproval?.kind, "fileChange");
   assert.deepEqual(fileApproval.commandApproval?.files, [join(other.path, "notes.md")]);
   assert.deepEqual(fileApproval.commandApproval?.choices, ["approve", "approveForSession", "decline"]);
-  assert.deepEqual(fileApproval.commandApproval?.grantPaths, [other.path], "the card names the folder Allow for this task grants");
+  assert.deepEqual(fileApproval.commandApproval?.grantPaths, [other.path], "the card names the repository Allow for this task grants");
+  assert.deepEqual(fileApproval.commandApproval?.grantRepositories, ["ui"]);
   await resolve(fileApproval.id, "approveForSession");
   assert.deepEqual(replies.get("file-approval"), [{ decision: "acceptForSession" }]);
   assert.equal(getApprovals().at(-1)?.commandApproval?.status, "approved-for-session");
-  assert.deepEqual(task.agent.grantedPaths, [other.path], "allowing for the task grants the edited folder");
-  assert.ok(internal.directTaskTurnScope(task).sandboxPolicy.writableRoots.includes(other.path), "later turns can write the folder");
-  assert.deepEqual(internal.sessions.get(unrelatedId).agent.grantedPaths, undefined, "grants stay with their task");
+  assert.deepEqual(task.agent.directTask.projectIds, ["api", "ui"], "allowing for the task grants the whole repository");
+  assert.equal(task.agent.grantedPaths, undefined);
+  assert.ok(task.agent.checkoutBases.some(({ projectId }: { projectId: string }) => projectId === "ui"),
+    "the repository is snapshotted before its first write");
+  assert.ok(internal.directTaskTurnScope(task).sandboxPolicy.writableRoots.includes(other.path), "later turns can write the repository");
+  assert.deepEqual(internal.sessions.get(unrelatedId).agent.directTask.projectIds, ["api"], "grants stay with their task");
+  // Codex asks again for writes it started before the grant reached its sandbox; those no longer need a card.
+  const cards = getApprovals().length;
+  internal.onEvent({ method: "item/started", params: { threadId: task.threadId, turnId: task.run.turn.id,
+    item: { id: "patch-2", type: "fileChange", changes: [{ path: join(other.path, "more.md"), kind: { type: "add" }, diff: "" }] } } });
+  await internal.onRequest({ id: "granted-file", method: "item/fileChange/requestApproval", params: {
+    threadId: task.threadId, turnId: task.run.turn.id, itemId: "patch-2", reason: "Add notes." } });
+  assert.deepEqual(replies.get("granted-file"), [{ decision: "accept" }]);
+  assert.equal(getApprovals().length, cards);
   for (const [itemId, file] of [["home-file", join(homedir(), ".bashrc")], ["root-file", "/notes.md"]]) {
     internal.onEvent({ method: "item/started", params: { threadId: task.threadId, turnId: task.run.turn.id,
       item: { id: itemId, type: "fileChange", changes: [{ path: file, kind: { type: "update" }, diff: "" }] } } });
@@ -184,17 +209,19 @@ test("native Codex permission requests become one-time decisions in the task cha
     const broad = getApprovals().at(-1)!;
     assert.equal(broad.commandApproval?.grantPaths, undefined, `a single file never grants ${dirname(file)}`);
     await resolve(broad.id, "approveForSession");
-    assert.deepEqual(task.agent.grantedPaths, [other.path]);
+    assert.equal(task.agent.grantedPaths, undefined);
   }
 
-  const requested = { fileSystem: { write: [other.path], read: null }, network: null };
+  // A folder outside the workspace repositories.
+  const notes = join(fixture.root, "notes");
+  const requested = { fileSystem: { write: [notes], read: null }, network: null };
   await internal.onRequest({ id: "permission-request", method: "item/permissions/requestApproval", params: {
     threadId: task.threadId, turnId: task.run.turn.id, itemId: "permissions-1", cwd: api.path,
     reason: "Write to the requested folder.", permissions: requested,
   } });
   const permission = getApprovals().at(-1)!;
   assert.equal(permission.commandApproval?.kind, "permissions");
-  assert.deepEqual(permission.commandApproval?.writePaths, [other.path]);
+  assert.deepEqual(permission.commandApproval?.writePaths, [notes]);
   await resolve(permission.id, "decline");
   assert.deepEqual(replies.get("permission-request"), [{ permissions: {}, scope: "turn" }]);
   await internal.onRequest({ id: "permission-granted", method: "item/permissions/requestApproval", params: {
@@ -205,7 +232,7 @@ test("native Codex permission requests become one-time decisions in the task cha
   const hidden = getApprovals().length;
   await internal.onRequest({ id: "permission-hidden", method: "item/permissions/requestApproval", params: {
     threadId: task.threadId, turnId: task.run.turn.id, itemId: "permissions-3", cwd: api.path, reason: null,
-    permissions: { fileSystem: { write: [other.path, "/home/user/.ssh\u200b"] } },
+    permissions: { fileSystem: { write: [notes, "/home/user/.ssh\u200b"] } },
   } });
   assert.deepEqual(replies.get("permission-hidden"), [{ permissions: {}, scope: "turn" }]);
   await internal.onRequest({ id: "blind-file-approval", method: "item/fileChange/requestApproval", params: {
@@ -309,8 +336,9 @@ test("native Codex permission requests become one-time decisions in the task cha
 test("an imperative answer resolves a product question in a writable turn", async (t) => {
   const fixture = crossRepoFixture(t);
   if (!fixture) return;
-  const { runtime, internal, projects, requests, call, complete } = fixture;
-  const agentId = String(await runtime.command({ type: "createTask", name: "Footer", projectIds: ["ui"] }));
+  const { runtime, internal, projects, requests, call, complete, grant } = fixture;
+  const agentId = String(await runtime.command({ type: "createTask", name: "Footer" }));
+  grant(agentId, "ui");
   const task = internal.sessions.get(agentId);
   const getQuestion = () => runtime.snapshot().agents.find(({ id }) => id === agentId)?.messages
     .find((message) => message.productQuestion);
@@ -345,8 +373,8 @@ test("direct tasks observe only their native children and recover their history 
   internal.store = store;
   internal.storageReady = true;
   internal.usage = new WorkspaceUsage(store.usagePath);
-  const parentId = String(await runtime.command({ type: "createTask", name: "Release note", projectIds: [] }));
-  const soloId = String(await runtime.command({ type: "createTask", name: "Solo draft", projectIds: [] }));
+  const parentId = String(await runtime.command({ type: "createTask", name: "Release note" }));
+  const soloId = String(await runtime.command({ type: "createTask", name: "Solo draft" }));
   const parent = internal.sessions.get(parentId);
   const solo = internal.sessions.get(soloId);
   await runtime.command({ type: "send", agentId: parentId, text: "Ask one child to check the release note." });
@@ -449,10 +477,12 @@ test("direct tasks observe only their native children and recover their history 
 test("tasks sharing a repository are warned, and Git changes no single task made are left out", async (t) => {
   const fixture = crossRepoFixture(t);
   if (!fixture) return;
-  const { runtime, internal, projects, requests, complete } = fixture;
+  const { runtime, internal, projects, requests, complete, grant } = fixture;
   const [api] = projects;
-  const first = String(await runtime.command({ type: "createTask", name: "First", projectIds: ["api"] }));
-  const second = String(await runtime.command({ type: "createTask", name: "Second", projectIds: ["api", "ui"] }));
+  const first = String(await runtime.command({ type: "createTask", name: "First" }));
+  const second = String(await runtime.command({ type: "createTask", name: "Second" }));
+  grant(first, "api");
+  grant(second, "api", "ui");
   const agent = (id: string) => runtime.snapshot().agents.find((entry) => entry.id === id)!;
   const settle = async () => {
     await new Promise((resolve) => setTimeout(resolve, 400));
@@ -507,8 +537,9 @@ test("tasks sharing a repository are warned, and Git changes no single task made
 test("a reply sent while the agent is working can resolve the question it answers", async (t) => {
   const fixture = crossRepoFixture(t);
   if (!fixture) return;
-  const { runtime, internal, call, complete } = fixture;
-  const agentId = String(await runtime.command({ type: "createTask", name: "Footer", projectIds: ["ui"] }));
+  const { runtime, internal, call, complete, grant } = fixture;
+  const agentId = String(await runtime.command({ type: "createTask", name: "Footer" }));
+  grant(agentId, "ui");
   const task = internal.sessions.get(agentId);
   const question = () => runtime.snapshot().agents.find(({ id }) => id === agentId)!.messages.find(({ productQuestion }) => productQuestion)!;
   await runtime.command({ type: "send", agentId, text: "Review the footer." });
@@ -530,9 +561,10 @@ test("a reply sent while the agent is working can resolve the question it answer
 test("a Codex repository task has network and tool caches, and its subagents ask on the task's card", async (t) => {
   const fixture = crossRepoFixture(t);
   if (!fixture) return;
-  const { runtime, internal, projects, requests, complete } = fixture;
+  const { runtime, internal, projects, requests, complete, grant } = fixture;
   const [api] = projects;
-  const agentId = String(await runtime.command({ type: "createTask", name: "API work", projectIds: ["api"] }));
+  const agentId = String(await runtime.command({ type: "createTask", name: "API work" }));
+  grant(agentId, "api");
   const task = internal.sessions.get(agentId);
   await runtime.command({ type: "send", agentId, text: "Install the dependencies in a subagent." });
   const policy = requests.findLast(({ method }) => method === "turn/start")?.params.sandboxPolicy;
@@ -560,13 +592,14 @@ test("a Codex repository task has network and tool caches, and its subagents ask
   await runtime.command({ type: "resolveCommandApproval", agentId, requestId: command.id, decision: "approve" });
   assert.deepEqual(replies.get("child-command"), { decision: "accept" });
 
-  // A subagent's file change lists its files on the task's card.
+  // A subagent's file change in a repository the task may not write yet lists its files on the task's card.
+  const elsewhere = join(projects[1].path, "package.json");
   internal.onEvent({ method: "item/started", params: { threadId: "installer-thread", turnId: "installer-turn",
-    item: { id: "child-patch", type: "fileChange", changes: [{ path: join(api.path, "package.json"), kind: { type: "update" }, diff: "" }] } } });
+    item: { id: "child-patch", type: "fileChange", changes: [{ path: elsewhere, kind: { type: "update" }, diff: "" }] } } });
   await internal.onRequest({ id: "child-file", method: "item/fileChange/requestApproval", params: {
     threadId: "installer-thread", turnId: "installer-turn", itemId: "child-patch" } });
   const file = card().at(-1)!;
-  assert.deepEqual(file.commandApproval?.files, [join(api.path, "package.json")]);
+  assert.deepEqual(file.commandApproval?.files, [elsewhere]);
   assert.equal(file.commandApproval?.requestedBy, "Installer");
   // Codex withdrawing the subagent's request expires the card.
   internal.onEvent({ method: "serverRequest/resolved", params: { threadId: "installer-thread", requestId: "child-file" } });
