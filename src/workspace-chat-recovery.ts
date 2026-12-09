@@ -1,4 +1,4 @@
-import type { WorkspaceMessage } from "./workspace-runtime.ts";
+import type { WorkspaceMessage } from "./workspace-types.ts";
 
 /**
  * Codex App Server rejects turn input longer than this many Unicode characters

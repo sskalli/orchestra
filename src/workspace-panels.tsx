@@ -1,7 +1,7 @@
 import { LuFoldHorizontal, LuMaximize2, LuMinimize2, LuPanelLeftClose, LuPanelRightClose } from "react-icons/lu";
 import type { CSSProperties, KeyboardEvent, ReactNode, Ref } from "react";
 import type { PanelId, PanelSize } from "./workspace-layout.ts";
-import type { AgentStatus } from "./workspace-runtime.ts";
+import type { AgentStatus } from "./workspace-types.ts";
 import { statusLabels } from "./workspace-session-summary.ts";
 import "./workspace-panels.css";
 

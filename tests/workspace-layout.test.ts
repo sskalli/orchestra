@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { clampPanelWidth, collapse, defaultLayout, emphasize, panelColumn, panelSizes, readLayout, readPanelWidths, resizeTarget } from "../src/workspace-layout.ts";
 import { readSessionListView, relativeTime, sessionActivity, sessionRows, visibleSessionRows } from "../src/workspace-session-summary.ts";
-import type { WorkspaceAgent } from "../src/workspace-runtime.ts";
+import type { WorkspaceAgent } from "../src/workspace-types.ts";
 
 const desktop = { narrow: false, wide: false };
 

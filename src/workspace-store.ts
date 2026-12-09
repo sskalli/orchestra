@@ -3,7 +3,7 @@ import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { acquirePathReservations, reservationOwnerAlive, releasePathReservations } from "./workspace-reservations.ts";
-import type { WorkspaceAgent } from "./workspace-runtime.ts";
+import type { WorkspaceAgent } from "./workspace-types.ts";
 
 export type SavedSession = {
   agent: WorkspaceAgent;

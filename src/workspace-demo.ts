@@ -1,4 +1,4 @@
-import type { WorkspaceAgent } from "./workspace-runtime.ts";
+import type { WorkspaceAgent } from "./workspace-types.ts";
 
 type DemoTask = Pick<WorkspaceAgent, "id" | "name" | "messages"> &
   Partial<Pick<WorkspaceAgent, "parentId" | "nativeChild" | "directTask" | "duty" | "status" | "orchestrator">>;

@@ -7,7 +7,8 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { Event, Id, ProviderServer } from "../src/app-server.ts";
 import { messageCharacterLimit, messageLength, messageLengthProblem, OrderedSends, restoredDraft, retryableMessageId } from "../src/workspace-chat-recovery.ts";
-import { WorkspaceRuntime, type WorkspaceMessage } from "../src/workspace-runtime.ts";
+import type { WorkspaceMessage } from "../src/workspace-types.ts";
+import { WorkspaceRuntime } from "../src/workspace-runtime.ts";
 import { workspaceStore } from "../src/workspace-store.ts";
 
 type Script = "ok" | "rate-limit" | "retried-rate-limit" | "network-failure" | "slow-fail" | "slow-reconnect" | "disk-quota" | "hold";

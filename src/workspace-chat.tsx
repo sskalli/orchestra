@@ -9,7 +9,7 @@ import { ChatMarkdown, InlineCodeCopy } from "./workspace-markdown.tsx";
 import { useComposerAssist } from "./workspace-composer.tsx";
 import { AttachmentPills, useFileDrop, withAttachments } from "./workspace-file-drop.tsx";
 import type { AttachedFile } from "./workspace-file-drop.tsx";
-import type { ApprovalChoice, PermissionApproval, SystemMessageKind, WorkspaceAgent, WorkspaceMessage } from "./workspace-runtime.ts";
+import type { ApprovalChoice, PermissionApproval, SystemMessageKind, WorkspaceAgent, WorkspaceMessage } from "./workspace-types.ts";
 import { messageLengthProblem, OrderedSends, restoredDraft, retryableMessageId } from "./workspace-chat-recovery.ts";
 
 import "./workspace-chat.css";

@@ -1,4 +1,4 @@
-import type { WorkspaceCommand } from "./workspace-runtime.ts";
+import type { WorkspaceCommand } from "./workspace-types.ts";
 
 export class UnknownCommandOutcome extends Error {
   constructor() {

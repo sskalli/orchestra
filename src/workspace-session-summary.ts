@@ -1,5 +1,5 @@
 import { agentAppearance } from "./workspace-agent-appearance.ts";
-import type { AgentStatus, WorkspaceAgent, WorkspaceSnapshot } from "./workspace-runtime.ts";
+import type { AgentStatus, WorkspaceAgent, WorkspaceSnapshot } from "./workspace-types.ts";
 import { needsUserInput, waitingText } from "./workspace-status.ts";
 
 type UsageTotals = NonNullable<WorkspaceSnapshot["usage"]>["byAgent"][string];

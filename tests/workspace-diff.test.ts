@@ -354,7 +354,7 @@ test("the runtime reports a task's checkouts and the worktrees it creates as dif
   git(ui.path, "worktree", "add", "-b", "feature", own);
   writeFileSync(join(own, "index.mjs"), "export default 'feature';\n");
   internal.onEvent({ method: "turn/completed", params: { threadId: task.threadId, turn: { id: task.run.turn.id, status: "completed" } } });
-  await Promise.all([...internal.gitChecks]);
+  await Promise.all([...internal.git.pending]);
   assert.deepEqual(runtime.snapshot().agents.find(({ id }) => id === agentId)?.taskWorktrees,
     [{ projectId: "ui", path: own, base: ui.base, branch: "feature" }]);
   const withOwn = runtime.diffSources(agentId);

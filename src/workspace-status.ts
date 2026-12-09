@@ -1,4 +1,4 @@
-import type { WorkspaceAgent, WorkspaceMessage } from "./workspace-runtime.ts";
+import type { WorkspaceAgent, WorkspaceMessage } from "./workspace-types.ts";
 
 export function needsUserInput(message: WorkspaceMessage) {
   return message.productQuestion?.status === "pending" ||

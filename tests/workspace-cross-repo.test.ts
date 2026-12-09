@@ -231,10 +231,10 @@ test("the orchestrator lists, reads, starts and messages other sessions, and nev
 
   // Deleting a session forgets what was read from it.
   await call(orchestrator, "read_session", { sessionId: started.sessionId });
-  assert.equal(internal.orchestratorReads.get(orchestratorId).has(started.sessionId), true);
+  assert.equal(internal.orchestrator.reads.get(orchestratorId).has(started.sessionId), true);
   complete(created);
   await runtime.command({ type: "delete", agentId: started.sessionId });
-  assert.equal(internal.orchestratorReads.get(orchestratorId).has(started.sessionId), false);
+  assert.equal(internal.orchestrator.reads.get(orchestratorId).has(started.sessionId), false);
   complete(orchestrator);
 });
 
@@ -273,7 +273,7 @@ test("native Codex permission requests become one-time decisions in the task cha
     item: { id: "commit-1", type: "commandExecution", command: "git commit", status: "completed", exitCode: 0 } } });
   // Readings wait briefly so one covers a burst of commands, then run in the background.
   await new Promise((resolve) => setTimeout(resolve, 400));
-  await Promise.all([...internal.gitChecks]);
+  await Promise.all([...internal.git.pending]);
   const gitNotes = () => runtime.snapshot().agents.find(({ id }) => id === agentId)!.messages.filter(({ kind }) => kind === "git");
   assert.equal(gitNotes().length, 1);
   assert.match(gitNotes()[0].text, /^Committed 1 commit on `[^`]+` in api: `[0-9a-f]{7}` Agent commit$/);
@@ -313,7 +313,7 @@ test("native Codex permission requests become one-time decisions in the task cha
   assert.equal(task.agent.grantedPaths, undefined);
   assert.ok(task.agent.checkoutBases.some(({ projectId }: { projectId: string }) => projectId === "ui"),
     "the repository is snapshotted before its first write");
-  assert.ok(internal.directTaskTurnScope(task).sandboxPolicy.writableRoots.includes(other.path), "later turns can write the repository");
+  assert.ok(internal.context.turnScope(task).sandboxPolicy.writableRoots.includes(other.path), "later turns can write the repository");
   assert.deepEqual(internal.sessions.get(unrelatedId).agent.directTask.projectIds, ["api"], "grants stay with their task");
   // Codex asks again for writes it started before the grant reached its sandbox; those no longer need a card.
   const cards = getApprovals().length;
@@ -673,7 +673,7 @@ test("tasks sharing a repository are warned, and Git changes no single task made
   const agent = (id: string) => runtime.snapshot().agents.find((entry) => entry.id === id)!;
   const settle = async () => {
     await new Promise((resolve) => setTimeout(resolve, 400));
-    await Promise.all([...internal.gitChecks]);
+    await Promise.all([...internal.git.pending]);
   };
   const commandDone = (id: string) => internal.onEvent({ method: "item/completed", params: {
     threadId: internal.sessions.get(id).threadId, turnId: internal.sessions.get(id).run.turn.id,

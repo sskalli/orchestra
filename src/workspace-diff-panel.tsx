@@ -3,7 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { CSSProperties, KeyboardEvent, PointerEvent, ReactNode, RefObject } from "react";
 import type { DiffFile, DiffGroup, TaskDiff } from "./workspace-diff.ts";
 import { buildFileTree, treeFiles, type FileTreeNode } from "./workspace-diff-tree.ts";
-import type { WorkspaceAgent } from "./workspace-runtime.ts";
+import type { WorkspaceAgent } from "./workspace-types.ts";
 import "./workspace-diff-panel.css";
 
 export type DiffLayout = "floating" | "tabs" | "overlay";
