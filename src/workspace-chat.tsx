@@ -1,21 +1,25 @@
 import { OrbitSpinner } from "./workspace-orbit-spinner.tsx";
 import { needsUserInput, waitingText } from "./workspace-status.ts";
 import { agentAppearance } from "./workspace-agent-appearance.ts";
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { FormEvent, KeyboardEvent, PointerEvent, ReactNode } from "react";
-import { LuArrowUp, LuCornerDownRight, LuEllipsis, LuPencil, LuSquare, LuTrash2 } from "react-icons/lu";
-import { CopyButton } from "./copy-button.tsx";
-import { ChatMarkdown, InlineCodeCopy } from "./workspace-markdown.tsx";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { FormEvent, KeyboardEvent, ReactNode } from "react";
+import { LuArrowUp, LuSquare } from "react-icons/lu";
+import { InlineCodeCopy } from "./workspace-markdown.tsx";
 import { useComposerAssist } from "./workspace-composer.tsx";
 import { AttachmentPills, useFileDrop, withAttachments } from "./workspace-file-drop.tsx";
 import type { AttachedFile } from "./workspace-file-drop.tsx";
-import type { ApprovalChoice, PermissionApproval, SystemMessageKind, WorkspaceAgent, WorkspaceMessage } from "./workspace-types.ts";
+import type { WorkspaceAgent } from "./workspace-types.ts";
+import { CommandApprovalCard, commandApprovalLabels, laterReply } from "./workspace-approval-card.tsx";
+import type { ResolveCommandApproval } from "./workspace-approval-card.tsx";
+import { isBlankReply, MessageActions, MessageEditor, MessageMarkdown, systemMessageLabels } from "./workspace-chat-message.tsx";
 import { messageLengthProblem, OrderedSends, restoredDraft, retryableMessageId } from "./workspace-chat-recovery.ts";
+
+import { useComposerResize } from "./use-composer-resize.ts";
+import { ChatHeader } from "./workspace-chat-header.tsx";
 
 import "./workspace-chat.css";
 
 type ChatAgent = WorkspaceAgent;
-type ResolveCommandApproval = (requestId: string, decision: ApprovalChoice) => Promise<void>;
 
 type ChatProps = {
   agent: ChatAgent;
@@ -68,236 +72,11 @@ const statusLabels = {
   notice: "Update available",
 };
 
-const systemMessageLabels: Record<SystemMessageKind, string> = {
-  error: "Error",
-  action: "Action required",
-  warning: "Warning",
-  notice: "Notice",
-  success: "Success",
-  git: "Git",
-};
-
-const messageTime = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
-
-const commandApprovalLabels: Record<PermissionApproval["status"], string> = {
-  pending: "Approval required",
-  approved: "Approved once",
-  "approved-for-session": "Allowed for this task",
-  declined: "Declined",
-  expired: "Approval expired",
-  unconfirmed: "Decision delivery unconfirmed",
-};
-
-const approvalChoiceLabels: Record<ApprovalChoice, [idle: string, busy: string]> = {
-  decline: ["Decline", "Declining…"],
-  approveForSession: ["Allow for this task", "Allowing…"],
-  approve: ["Approve once", "Approving…"],
-};
-
-/** A finished agent reply without visible text, such as one a provider saved before a tool call. */
-function isBlankReply(message: WorkspaceMessage) {
-  return message.role === "assistant" && message.state !== "streaming" && !message.text.trim();
-}
-
-function approvalWarning(approval: PermissionApproval) {
-  const folders = approval.grantPaths?.length ? ", and later turns of this task can write the folders listed under Allow for this task"
-    : approval.network ? `, and later turns of this task can reach ${approval.network === "Network access" ? "the network" : approval.network}` : "";
-  const session = approval.choices?.includes("approveForSession")
-    ? ` Allow for this task also covers similar requests until Orchestra restarts${folders}.` : "";
-  if (approval.kind === "fileChange") return "Approving lets the agent apply these file changes outside its current write access." + session;
-  if (approval.kind === "permissions") return "Approving extends the agent’s sandbox with the access listed below." + session;
-  if (approval.network && approval.summary) return `Approving lets this task’s commands reach ${approval.network}.` + session;
-  // Codex asks about commands only when they need to leave the sandbox; Claude says so in its headline.
-  if (!approval.summary || /outside the sandbox/.test(approval.summary)) {
-    return "Approving runs this command outside the sandbox with your local account’s access." + session;
-  }
-  return "Approving lets the agent run this command." + session;
-}
-
-function PathList({ paths }: { paths: string[] }) {
-  return <>{paths.map((path) => <code key={path} className="chat-command-approval-path">{path}</code>)}</>;
-}
-
-function CommandApprovalCard({ approval, requestId, blocked, onResolve, context }: {
-  approval: PermissionApproval;
-  requestId: string;
-  /** What the agent said about this request, when the request itself did not record it. */
-  context?: string;
-  blocked: boolean;
-  onResolve?: ResolveCommandApproval;
-}) {
-  const [submitting, setSubmitting] = useState<ApprovalChoice>();
-  const [error, setError] = useState("");
-  // Entries saved before choices were recorded offered a single approval and a decline.
-  const choices = (["decline", "approveForSession", "approve"] as const)
-    .filter((choice) => (approval.choices ?? ["approve", "decline"]).includes(choice));
-
-  async function resolve(decision: ApprovalChoice) {
-    if (approval.status !== "pending" || blocked || !onResolve || submitting) return;
-    setSubmitting(decision);
-    setError("");
-    try {
-      await onResolve(requestId, decision);
-    } catch (failure) {
-      setError(failure instanceof Error ? failure.message : "Could not resolve this approval.");
-      setSubmitting(undefined);
-    }
-  }
-
-  return (
-    <div className="chat-command-approval">
-      {approval.status === "pending" && <p className="chat-command-approval-warning">{approvalWarning(approval)}</p>}
-      <dl>
-        {approval.status === "pending" && (approval.context ?? context) &&
-          <div><dt>What the agent was doing</dt><dd className="chat-command-approval-context">{approval.context ?? context}</dd></div>}
-        {approval.reason && <div><dt>Why you’re asked</dt><dd>{approval.reason}</dd></div>}
-        {approval.requestedBy && <div><dt>Asked by</dt><dd>{approval.requestedBy}</dd></div>}
-        {approval.command && !(approval.network && approval.summary) && <div><dt>Command</dt><dd><code>{approval.command}</code></dd></div>}
-        {approval.files && <div><dt>Files</dt><dd><PathList paths={approval.files} /></dd></div>}
-        {approval.writePaths && <div><dt>Write access</dt><dd><PathList paths={approval.writePaths} /></dd></div>}
-        {approval.readPaths && <div><dt>Read access</dt><dd><PathList paths={approval.readPaths} /></dd></div>}
-        {approval.network && <div><dt>Network</dt><dd>{approval.network}</dd></div>}
-        {approval.grantPaths && approval.status === "pending" && <div><dt>Allow for this task</dt><dd><PathList paths={approval.grantPaths} /></dd></div>}
-        {approval.cwd && !(approval.network && approval.summary) && <div><dt>Runs in</dt><dd><code>{approval.cwd}</code></dd></div>}
-      </dl>
-      {approval.status === "pending" && onResolve && (
-        <>
-          {approval.declineStopsTurn && <p className="chat-command-approval-note">Declining stops this turn so you can reply with other instructions.</p>}
-          <div className="chat-command-approval-actions">
-            {choices.map((choice) => (
-              <button key={choice} type="button" className="chat-steer" disabled={blocked || !!submitting}
-                onClick={() => void resolve(choice)}>{approvalChoiceLabels[choice][submitting === choice ? 1 : 0]}</button>
-            ))}
-          </div>
-          {error && <p className="chat-error" role="alert">{error}</p>}
-        </>
-      )}
-    </div>
-  );
-}
-
-/** Some providers send the agent's explanation just after its request; a pending card shows it once it arrives. */
-function laterReply(messages: WorkspaceMessage[], request: WorkspaceMessage) {
-  for (const entry of messages.slice(messages.indexOf(request) + 1)) {
-    if (entry.role === "user") return undefined;
-    if (entry.role === "assistant" && entry.text.trim()) {
-      const text = entry.text.trim();
-      return text.length > 600 ? `${text.slice(0, 599).trimEnd()}…` : text;
-    }
-  }
-  return undefined;
-}
-
-// Snapshots replace every message object, so unchanged text skips Markdown parsing, which is slow for long pastes.
-const MessageMarkdown = memo(ChatMarkdown);
-
-function MessageActions({ message, onRetry, retrying, retryDisabled, onEdit, editDisabledReason, onDelete, onSteer, steering }: {
-  message: WorkspaceMessage; onRetry?: () => void; retrying?: boolean; retryDisabled?: boolean;
-  onEdit?: () => void; editDisabledReason?: string; onDelete?: () => void; onSteer?: () => void; steering?: boolean;
-}) {
-  const time = message.createdAt === undefined ? undefined : new Date(message.createdAt);
-  const editLabel = editDisabledReason ?? "Edit message";
-  return (
-    <footer className={`chat-message-actions${onRetry ? " chat-message-actions--retry" : ""}`}>
-      {onRetry && <button type="button" className="chat-steer" disabled={retryDisabled || retrying}
-        onClick={onRetry}>{retrying ? "Retrying…" : "Retry"}</button>}
-      {time && Number.isFinite(time.getTime()) &&
-        <time dateTime={time.toISOString()} title={time.toLocaleString()}>{messageTime.format(time)}</time>}
-      {onEdit && <button type="button" className="chat-icon-button" aria-label={editLabel} title={editLabel}
-        aria-disabled={Boolean(editDisabledReason)} onClick={() => { if (!editDisabledReason) onEdit(); }}>
-        <LuPencil aria-hidden="true" />
-      </button>}
-      {onSteer && <button type="button" className="chat-icon-button" aria-label="Send now into the current turn"
-        title="Send now into the current turn" disabled={steering} onClick={onSteer}>
-        <LuCornerDownRight aria-hidden="true" />
-      </button>}
-      {onDelete && <button type="button" className="chat-icon-button" aria-label="Delete queued message" title="Delete queued message"
-        onClick={onDelete}>
-        <LuTrash2 aria-hidden="true" />
-      </button>}
-      <CopyButton text={message.commandApproval?.command ?? message.text} label="Copy message" />
-    </footer>
-  );
-}
-
-/** Edits a sent message in place. Enter sends, Shift+Enter adds a line, and Escape cancels. Files can be dropped on it. */
-function MessageEditor({ value, saving, error, onChange, onSave, onCancel, onError }: {
-  value: string; saving?: boolean; error?: string;
-  onChange: (text: string) => void; onSave: (files: AttachedFile[]) => void; onCancel: () => void; onError: (message: string) => void;
-}) {
-  const input = useRef<HTMLTextAreaElement>(null);
-  const drop = useFileDrop({ disabled: saving, onError });
-  useLayoutEffect(() => {
-    const element = input.current;
-    if (!element) return;
-    element.focus({ preventScroll: true });
-    element.setSelectionRange(element.value.length, element.value.length);
-  }, []);
-  const save = () => onSave(drop.files);
-  const cancel = () => {
-    drop.discard();
-    onCancel();
-  };
-  return (
-    <div className="chat-message-editor" {...drop.dropProps}>
-      <textarea ref={input} aria-label="Edit message" value={value} readOnly={saving}
-        rows={Math.min(12, Math.max(2, value.split("\n").length))}
-        onChange={(event) => onChange(event.target.value)}
-        onKeyDown={(event) => {
-          if (event.nativeEvent.isComposing) return;
-          if (event.key === "Escape") {
-            event.preventDefault();
-            event.stopPropagation();
-            if (!saving) cancel();
-          } else if (event.key === "Enter" && !event.shiftKey) {
-            event.preventDefault();
-            save();
-          }
-        }} />
-      <p className="chat-message-editor-note">Sending rewinds the chat to this message. File changes stay.</p>
-      {error && <p className="chat-error" role="alert">{error}</p>}
-      <div className="chat-message-editor-footer">
-        <AttachmentPills files={drop.files} uploading={drop.uploading} onRemove={drop.remove} disabled={saving} />
-        <div className="chat-message-editor-actions">
-          <button type="button" className="chat-steer" disabled={saving} onClick={cancel}>Cancel</button>
-          <button type="button" className="chat-steer" disabled={saving || (!value.trim() && !drop.files.length)} onClick={save}>
-            {saving ? "Sending…" : "Send edit"}
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
 function Conversation({
   agent, projectLabel, draft: initialDraft, composerHeight, onComposerHeightChange, onDraftInput, onDraftChange, onDraftRestore, onSend, onSteer, onEditMessage, onDeleteQueuedMessage, onSteerQueuedMessage, onCancel, onResumeQueue, onClose,
   disabled, disabledReason, providerNotice, focusMessageId, focusRequest, onOpenAgent, onLifecycle, lifecycleLabels, onRename, onResolveCommandApproval, onResolveProductQuestion, modelPicker, headerActions,
 }: ChatProps) {
   const transcript = useRef<HTMLDivElement>(null);
-  const actions = useRef<HTMLDivElement>(null);
-  const actionsButton = useRef<HTMLButtonElement>(null);
-  const actionsId = useId();
-  const [actionsOpen, setActionsOpen] = useState(false);
-  useEffect(() => {
-    if (!actionsOpen) return;
-    const dismissOutside = (event: Event) => {
-      if (event.target instanceof Node && !actions.current?.contains(event.target)) setActionsOpen(false);
-    };
-    const dismissWithEscape = (event: globalThis.KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      event.stopPropagation();
-      setActionsOpen(false);
-      actionsButton.current?.focus();
-    };
-    document.addEventListener("pointerdown", dismissOutside, true);
-    document.addEventListener("click", dismissOutside, true);
-    window.addEventListener("keydown", dismissWithEscape, true);
-    return () => {
-      document.removeEventListener("pointerdown", dismissOutside, true);
-      document.removeEventListener("click", dismissOutside, true);
-      window.removeEventListener("keydown", dismissWithEscape, true);
-    };
-  }, [actionsOpen]);
   const [hiddenMessages, setHiddenMessages] = useState<Set<string>>(() => new Set());
   useLayoutEffect(() => {
     if (!focusMessageId) return;
@@ -310,14 +89,9 @@ function Conversation({
   }, [focusMessageId, focusRequest]);
   const chat = useRef<HTMLElement>(null);
   const composer = useRef<HTMLFormElement>(null);
-  const divider = useRef<HTMLDivElement>(null);
   const composerId = useId();
   const composerInput = useRef<HTMLTextAreaElement>(null);
   const composerBox = useRef<HTMLDivElement>(null);
-  const resizeDrag = useRef<{ pointerId: number; start: number; height: number } | null>(null);
-  const resizeFrame = useRef<number | null>(null);
-  const pendingHeight = useRef<number | null>(null);
-  const composerLimits = useRef({ min: 0, max: 0 });
   const messages = useRef(new Map<string, HTMLElement>());
   const pinToBottom = useRef(true);
   // Images and diagrams grow after they load; keep a pinned transcript at the bottom when any message resizes.
@@ -371,47 +145,6 @@ function Conversation({
   const [resumingQueue, setResumingQueue] = useState(false);
   const [error, setError] = useState("");
   const { displayName } = agentAppearance(agent);
-  const title = useRef<HTMLHeadingElement>(null);
-  const renameInput = useRef<HTMLInputElement>(null);
-  const renameErrorId = useId();
-  const [nameDraft, setNameDraft] = useState<string | null>(null);
-  const [renameError, setRenameError] = useState("");
-  const [renaming, setRenaming] = useState(false);
-
-  const editingName = nameDraft !== null;
-  useLayoutEffect(() => {
-    if (editingName) {
-      renameInput.current?.focus();
-      renameInput.current?.select();
-    }
-  }, [editingName]);
-
-  function closeRename() {
-    setNameDraft(null);
-    setRenameError("");
-    requestAnimationFrame(() => title.current?.focus());
-  }
-
-  async function rename(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const name = nameDraft?.trim();
-    if (!onRename || !name || renaming || agent.lifecycleBusy) return;
-    setRenaming(true);
-    setRenameError("");
-    try {
-      await onRename(name);
-      closeRename();
-    } catch (failure) {
-      const detail = failure instanceof Error ? failure.message : "The task could not be renamed.";
-      setRenameError(detail === "Invalid workspace command"
-        ? "Restart Orchestra to load the server version that supports renaming."
-        : detail);
-      renameInput.current?.focus();
-    } finally {
-      setRenaming(false);
-    }
-  }
-
   const recipient = `${projectLabel ? `${projectLabel} / ` : ""}${displayName}`;
   const archived = agent.archivedAt !== undefined;
   const blocked = Boolean(disabled || archived || agent.lifecycleBusy || agent.nativeChild);
@@ -457,93 +190,10 @@ function Conversation({
     }
   }, [initialDraft]);
 
-  function composerBounds() {
-    const height = chat.current?.clientHeight ?? 0;
-    const header = chat.current?.querySelector<HTMLElement>(".chat-header")?.offsetHeight ?? 51;
-    const max = Math.max(0, Math.min(height * 0.65, height - header - 64));
-    return { min: Math.min(136, max), max };
-  }
-
-  function updateDivider() {
-    const element = divider.current;
-    const height = composer.current?.getBoundingClientRect().height;
-    if (!element || height === undefined) return;
-    const { min, max } = composerBounds();
-    composerLimits.current = { min, max };
-    element.setAttribute("aria-valuemin", String(Math.round(min)));
-    element.setAttribute("aria-valuemax", String(Math.round(max)));
-    element.setAttribute("aria-valuenow", String(Math.round(Math.max(min, Math.min(max, height)))));
-  }
-
-  useEffect(() => {
-    const container = chat.current;
-    const form = composer.current;
-    if (!container || !form) return;
-    const observer = new ResizeObserver(() => {
-      updateDivider();
+  const { divider, dividerProps } = useComposerResize({ chat, composer, remountKey: archived, onHeightChange: onComposerHeightChange,
+    onLayoutChange: () => {
       if (pinToBottom.current && transcript.current) transcript.current.scrollTop = transcript.current.scrollHeight;
-    });
-    observer.observe(container);
-    observer.observe(form);
-    updateDivider();
-    return () => {
-      observer.disconnect();
-      if (resizeFrame.current !== null) cancelAnimationFrame(resizeFrame.current);
-    };
-  }, [archived]);
-
-  function applyComposerHeight() {
-    if (resizeFrame.current !== null) cancelAnimationFrame(resizeFrame.current);
-    resizeFrame.current = null;
-    if (pendingHeight.current === null || !composer.current) return;
-    composer.current.style.height = `${pendingHeight.current}px`;
-    divider.current?.setAttribute("aria-valuenow", String(pendingHeight.current));
-  }
-
-  function setComposerHeight(height: number) {
-    const { min, max } = composerLimits.current;
-    pendingHeight.current = Math.round(Math.max(min, Math.min(max, height)));
-    if (resizeFrame.current === null) resizeFrame.current = requestAnimationFrame(applyComposerHeight);
-  }
-
-  function startComposerResize(event: PointerEvent<HTMLDivElement>) {
-    if (event.button !== 0 || !composer.current) return;
-    event.preventDefault();
-    event.currentTarget.focus();
-    composerLimits.current = composerBounds();
-    event.currentTarget.setPointerCapture(event.pointerId);
-    resizeDrag.current = { pointerId: event.pointerId, start: event.clientY, height: composer.current.getBoundingClientRect().height };
-  }
-
-  function moveComposerResize(event: PointerEvent<HTMLDivElement>) {
-    const drag = resizeDrag.current;
-    if (!drag || drag.pointerId !== event.pointerId) return;
-    setComposerHeight(drag.height + drag.start - event.clientY);
-  }
-
-  function endComposerResize(event: PointerEvent<HTMLDivElement>) {
-    if (resizeDrag.current?.pointerId !== event.pointerId) return;
-    applyComposerHeight();
-    resizeDrag.current = null;
-    if (pendingHeight.current !== null) onComposerHeightChange(pendingHeight.current);
-    pendingHeight.current = null;
-  }
-
-  function composerResizeKey(event: KeyboardEvent<HTMLDivElement>) {
-    const direction = event.key === "ArrowUp" || event.key === "PageUp" ? 1
-      : event.key === "ArrowDown" || event.key === "PageDown" ? -1 : 0;
-    if (!direction && event.key !== "Home" && event.key !== "End") return;
-    event.preventDefault();
-    if (resizeDrag.current) return;
-    const { min, max } = composerBounds();
-    composerLimits.current = { min, max };
-    const current = pendingHeight.current ?? composer.current?.getBoundingClientRect().height ?? min;
-    const step = event.key.startsWith("Page") ? 32 : 8;
-    setComposerHeight(event.key === "Home" ? min : event.key === "End" ? max : current + direction * step);
-    applyComposerHeight();
-    if (pendingHeight.current !== null) onComposerHeightChange(pendingHeight.current);
-    pendingHeight.current = null;
-  }
+    } });
 
   useLayoutEffect(() => {
     const element = transcript.current;
@@ -816,69 +466,12 @@ function Conversation({
 
   return (
     <section ref={chat} className="workspace-chat" aria-label={`${recipient} chat`}>
-      <header className="chat-header">
-        <div className="chat-header-copy">
-          {nameDraft !== null ? (
-            <form className="chat-rename" onSubmit={rename} onKeyDown={(event) => {
-              if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
-              event.stopPropagation();
-              if (!renaming) closeRename();
-            }}>
-              <input ref={renameInput} aria-label="Agent name" value={nameDraft} maxLength={60} required
-                aria-invalid={Boolean(renameError)} aria-describedby={renameError ? renameErrorId : undefined}
-                readOnly={renaming} onChange={(event) => {
-                  setNameDraft(event.target.value);
-                  setRenameError("");
-                }} />
-              <button type="submit" disabled={!nameDraft.trim() || renaming || agent.lifecycleBusy}>Save</button>
-              <button type="button" disabled={renaming} onClick={closeRename}>Cancel</button>
-              {renameError && <span className="chat-rename-error" id={renameErrorId} role="alert">{renameError}</span>}
-            </form>
-          ) : <>
-            <h2 ref={title} className="chat-agent-title" tabIndex={-1}>
-              <span className="chat-agent-name">{displayName}</span>
-              <span className="chat-agent-divider" aria-hidden="true">|</span>
-              <span className="chat-agent-status" data-status={headerTone}>{headerStatus.toLowerCase()}</span>
-            </h2>
-          </>}
-        </div>
-        {headerActions}
-        <div ref={actions} className="chat-lifecycle-menu">
-          <button ref={actionsButton} className="interface-icon-button" type="button" aria-label="More actions"
-            title="More actions" aria-expanded={actionsOpen} aria-controls={actionsId}
-            onClick={() => setActionsOpen((open) => !open)}>
-            <LuEllipsis aria-hidden="true" strokeWidth={1.5} />
-          </button>
-          <div id={actionsId} hidden={!actionsOpen}>
-            {onRename && <button type="button" disabled={agent.lifecycleBusy || editingName} onClick={() => {
-              setActionsOpen(false);
-              setNameDraft(agent.name);
-            }}>Rename</button>}
-            <button type="button" onClick={() => {
-              setActionsOpen(false);
-              actionsButton.current?.focus();
-              setHiddenMessages(new Set(agent.messages
-                .filter((message) => !needsUserInput(message))
-                .map((message) => message.id)));
-              pinToBottom.current = true;
-            }}>Clear chat</button>
-            {onLifecycle && <>
-              <button type="button" disabled={agent.lifecycleBusy} onClick={() => {
-                setActionsOpen(false);
-                onLifecycle(archived ? "restore" : "archive");
-              }}>{archived ? "Restore" : lifecycleLabels?.archive ?? "Archive task"}</button>
-              <button type="button" disabled={agent.lifecycleBusy} onClick={() => {
-                setActionsOpen(false);
-                onLifecycle("delete");
-              }}>{lifecycleLabels?.delete ?? "Delete permanently…"}</button>
-            </>}
-          </div>
-        </div>
-        {onClose && <button className="chat-icon-button" type="button" onClick={onClose}
-          aria-label="Close conversation" title="Close conversation">
-          <span aria-hidden="true">×</span>
-        </button>}
-      </header>
+      <ChatHeader agent={agent} displayName={displayName} status={headerStatus} tone={headerTone} archived={archived}
+        headerActions={headerActions} onRename={onRename} onLifecycle={onLifecycle} lifecycleLabels={lifecycleLabels} onClose={onClose}
+        onClearChat={() => {
+          setHiddenMessages(new Set(agent.messages.filter((message) => !needsUserInput(message)).map((message) => message.id)));
+          pinToBottom.current = true;
+        }} />
       {agent.nativeChild && <div className="chat-native-child">
         <span>Read-only subagent transcript.</span>
         {agent.parentId && <button className="chat-steer" type="button"
@@ -907,8 +500,7 @@ function Conversation({
       {!archived && !agent.nativeChild && <>
       <div ref={divider} className="chat-composer-resize" role="separator" tabIndex={0} aria-orientation="horizontal"
         aria-label="Resize chat input" aria-controls={composerId}
-        onPointerDown={startComposerResize} onPointerMove={moveComposerResize} onPointerUp={endComposerResize}
-        onPointerCancel={endComposerResize} onLostPointerCapture={endComposerResize} onKeyDown={composerResizeKey} />
+{...dividerProps} />
       <form id={composerId} ref={composer} className="chat-composer" style={{ height: composerHeight }} onSubmit={submit}>
         {agent.queueDepth > 0 || showWorkingIndicator ? (
           <div className="chat-queue" aria-live="polite">
