@@ -38,3 +38,7 @@ npm run build
 ```
 
 See [PRODUCT.md](PRODUCT.md), [TECHNICAL.md](TECHNICAL.md), and [ROADMAP.md](ROADMAP.md) for product behavior, architecture, and remaining work.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

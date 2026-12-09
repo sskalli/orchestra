@@ -5,6 +5,7 @@
   "homepage": "https://github.com/sskalli/orchestra",
   "desktopName": "orchestra-desktop.desktop",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "main": "src/desktop/main.mjs",
   "engines": {
