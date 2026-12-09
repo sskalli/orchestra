@@ -134,7 +134,8 @@ export type WorkspaceCommand =
   | { type: "send" | "steer"; agentId: string; text: string }
   | { type: "editMessage"; agentId: string; messageId: string; text: string }
   | { type: "deleteQueuedMessage" | "steerQueuedMessage"; agentId: string; messageId: string }
-  | { type: "resumeQueue" | "cancel" | "restore" | "delete"; agentId: string }
+  | { type: "resumeQueue" | "cancel"; agentId: string }
+  | { type: "restore" | "delete"; agentId: string }
   | { type: "rename"; agentId: string; name: string }
   | { type: "archive"; agentId: string; stopRunning?: boolean };
 
@@ -494,14 +495,14 @@ export class WorkspaceRuntime {
   }
 
   /** Message input; Codex also gets the skill item for a leading "/skill", since it does not parse slash names itself. */
-  private async userInput(session: AgentSession, text: string, message: string) {
+  private async userInput(text: string, message: string) {
     if (this.engine !== "codex" || !message.startsWith("/")) return input(text);
     const catalog = this.skillCatalog();
     // A scope nobody opened the menu for has no list yet; load it rather than silently dropping the skill.
     let timer: ReturnType<typeof setTimeout> | undefined;
     const skills = catalog.known ?? await Promise.race([
       catalog.list().catch(() => undefined),
-      new Promise<undefined>((resolve) => { timer = setTimeout(resolve, skillLookupTimeoutMs); }),
+      new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), skillLookupTimeoutMs); }),
     ]);
     clearTimeout(timer);
     return [...input(text), ...skillInputFor(message, skills)];
@@ -811,7 +812,7 @@ export class WorkspaceRuntime {
     let warning: string | undefined;
     if (!this.demo) {
       try {
-        const steerInput = await this.userInput(session, this.answerInput(session, entry), entry.text);
+        const steerInput = await this.userInput(this.answerInput(session, entry), entry.text);
         await this.server!.call("turn/steer", { threadId: session.threadId, expectedTurnId: run.turn!.id, input: steerInput,
           ...this.steerContext(session, entry) });
       } catch (error) {
@@ -890,7 +891,7 @@ export class WorkspaceRuntime {
     const run = session.run;
     if (!run?.turn || !this.acceptsLiveMessages(session)) return false;
     try {
-      const steerInput = await this.userInput(session, text, entry.text);
+      const steerInput = await this.userInput(text, entry.text);
       await this.server!.call("turn/steer", { threadId: session.threadId, expectedTurnId: run.turn.id, input: steerInput,
         ...this.steerContext(session, entry) });
     } catch {
@@ -1071,11 +1072,6 @@ export class WorkspaceRuntime {
     return [...this.sessions.values()].filter((entry) => ids.has(entry.agent.id));
   }
 
-  private hasRunningNativeChildren(root: AgentSession) {
-    return this.subtree(root).some(({ agent }) => agent.nativeChild && !agent.archivedAt &&
-      (agent.status === "working" || (agent.unavailableReason?.startsWith(unresolvedSubagentPrefix) || agent.unavailableReason?.startsWith(legacyUnresolvedSubagentPrefix))));
-  }
-
   private async lifecycle(root: AgentSession, command: Extract<WorkspaceCommand, { type: "archive" }> | { type: "restore" | "delete"; agentId: string }) {
     if (this.storageFailed) throw new Error("Resolve the workspace storage failure before changing tasks.");
     if (!this.demo && this.state.provider.state === "connecting") throw new Error("Wait for workspace recovery to finish.");
@@ -1160,6 +1156,7 @@ export class WorkspaceRuntime {
           }
           const folder = entry.agent.directTask?.folder;
           if (folder && this.store && dirname(folder) === this.store.taskFoldersPath) {
+            // Best effort: the task is already deleted; a folder that cannot be removed only stays on disk.
             try { rmSync(folder, { recursive: true, force: true }); } catch {}
           }
         }
@@ -1449,6 +1446,7 @@ export class WorkspaceRuntime {
         this.publish(false);
       }
     })
+      // A failed scan keeps the repositories found last time; the next refresh tries again.
       .catch(() => {}).finally(() => { this.repositoryScan = undefined; });
     return this.repositoryScan;
   }
@@ -1723,7 +1721,7 @@ export class WorkspaceRuntime {
     const messages = session.agent.messages;
     const answer = messages.findLast((entry) => entry.role === "user" && entry.state !== "queued" && !entry.answersProductQuestionId);
     const question = answer && messages.slice(0, messages.indexOf(answer)).find(({ id }) => id === questionId);
-    if (question?.productQuestion?.status !== "pending") throw new Error("Choose a pending question from before the user's latest reply in the current task.");
+    if (!answer || question?.productQuestion?.status !== "pending") throw new Error("Choose a pending question from before the user's latest reply in the current task.");
     question.productQuestion = { status: "answered", answerMessageId: answer.id };
     answer.answersProductQuestionId = question.id;
     if (!this.persist()) {
@@ -1793,7 +1791,7 @@ export class WorkspaceRuntime {
       this.publish();
     }
     try {
-      const turnInput = await this.userInput(session, this.answerInput(session, next), next.text);
+      const turnInput = await this.userInput(this.answerInput(session, next), next.text);
       if (session.run !== run) return;
       const { turn } = await this.server!.call<{ turn: Turn }>("turn/start", {
         threadId: session.threadId,
@@ -1848,7 +1846,7 @@ export class WorkspaceRuntime {
     if (!this.demo) {
       try {
         const expectedTurnId = session.run!.turn!.id;
-        const steerInput = await this.userInput(session, text, text);
+        const steerInput = await this.userInput(text, text);
         await this.server!.call("turn/steer", {
         threadId: session.threadId,
         expectedTurnId,
@@ -2549,6 +2547,7 @@ export class WorkspaceRuntime {
   }
 
   private queueGitCheck(session: AgentSession, watch: GitWatch) {
+    // Git activity is informational: a failed check only misses a chat notice, and the next check sees the same commits.
     const check = (session.gitChain ?? Promise.resolve()).then(() => this.checkGitActivity(session, watch)).catch(() => {});
     session.gitChain = check;
     this.gitChecks.add(check);
@@ -2683,7 +2682,7 @@ export class WorkspaceRuntime {
   }
 
   private seedDemo() {
-    for (const task of demoTasks(this.projects[0].id)) {
+    for (const task of demoTasks()) {
       const { agent } = this.createAgent(task.id, task.name, "worker", task.parentId);
       Object.assign(agent, task);
     }

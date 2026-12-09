@@ -143,7 +143,7 @@ const activityStatus = {
 function flightLogEvents(agents: Agent[]): ActivityEvent[] {
   const activeAgents = agents.filter((agent) => !agent.archivedAt);
   const activeIds = new Set(activeAgents.map(({ id }) => id));
-  return activeAgents.filter((agent) => !agent.parentId || !activeIds.has(agent.parentId)).flatMap((root) => {
+  return activeAgents.filter((agent) => !agent.parentId || !activeIds.has(agent.parentId)).flatMap((root): ActivityEvent[] => {
     const agentName = root.name;
     const actions = activityFor(agents, root.id);
     if (actions.length) return actions.map(({ agent, messageId, text }) => {

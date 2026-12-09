@@ -13,6 +13,7 @@ import { commandPaths } from "./workspace-repositories.ts";
 export const claudeProviderId = "claude-code";
 const toolServerName = "orchestra";
 const effortLevels = new Set<unknown>(["low", "medium", "high", "xhigh", "max"] satisfies EffortLevel[]);
+const isEffortLevel = (value: unknown): value is EffortLevel => effortLevels.has(value);
 const modelListTimeoutMs = 60_000;
 
 /** Claude Code lists its default model as "default"; Orchestra then leaves the model unset. */
@@ -101,6 +102,28 @@ type Run = {
 type Child = { threadId: string; turn: JournalTurn; taskId?: string; ended?: Exclude<TurnStatus, "inProgress">; summary?: string;
   /** Completes a subagent Claude Code did not resume after its last background task finished. */
   resumeTimer?: ReturnType<typeof setTimeout> };
+/** The App Server request parameters Orchestra's runtime sends, as far as this adapter reads them. */
+type ClientParams = {
+  threadId?: string;
+  turnId?: string;
+  expectedTurnId?: string;
+  beforeTurnId?: string;
+  cwd?: string;
+  cwds?: unknown;
+  runtimeWorkspaceRoots?: unknown;
+  developerInstructions?: string;
+  dynamicTools?: unknown;
+  model?: string | null;
+  effort?: string | null;
+  networkHosts?: unknown;
+  additionalContext?: string;
+  input?: { type?: string; text?: string }[];
+  sandboxPolicy?: { type?: string; writableRoots?: unknown };
+};
+/** What Orchestra answers to a request: an approval decision, a tool result, or repository instructions. */
+type RequestResult = Record<string, unknown> | undefined;
+/** Parameters of a request about one thread, which must name it. */
+type ThreadParams = ClientParams & { threadId: string };
 type QueryFunction = (params: { prompt: AsyncIterable<SDKUserMessage>; options?: Options }) => Query;
 
 class InputQueue implements AsyncIterable<SDKUserMessage> {
@@ -297,11 +320,11 @@ export class ClaudeAppServer implements ProviderServer {
 
   private request(method: string, params: Event["params"], signal?: AbortSignal) {
     const id = `claude-request-${this.nextRequest++}`;
-    return new Promise<any>((resolve, reject) => {
+    return new Promise<RequestResult>((resolve, reject) => {
       const settle = (result: unknown) => {
         this.pending.delete(id);
         signal?.removeEventListener("abort", aborted);
-        resolve(result);
+        resolve(result && typeof result === "object" ? result as Record<string, unknown> : undefined);
       };
       const aborted = () => {
         if (!this.pending.has(id)) return;
@@ -330,18 +353,22 @@ export class ClaudeAppServer implements ProviderServer {
 
   notify() {}
 
-  async call<T>(method: string, params: any): Promise<T> {
+  async call<T>(method: string, params: ClientParams): Promise<T> {
     if (this.closed) throw new Error("Claude connection closed");
+    const thread = (): ThreadParams => {
+      if (typeof params.threadId !== "string" || !params.threadId) throw new Error(`${method} needs a threadId.`);
+      return params as ThreadParams;
+    };
     switch (method) {
       case "initialize": return {} as T;
       case "account/read": return { account: { type: "claude" } } as T;
       case "thread/start": return this.startThread(params) as T;
-      case "thread/resume": return this.resumeThread(params) as T;
-      case "thread/read": return this.readThread(params.threadId) as T;
-      case "thread/revert": return this.revertThread(params) as T;
-      case "turn/start": return this.startTurn(params) as T;
-      case "turn/steer": return this.steer(params) as T;
-      case "turn/interrupt": return this.interrupt(params) as T;
+      case "thread/resume": return this.resumeThread(thread()) as T;
+      case "thread/read": return this.readThread(thread().threadId) as T;
+      case "thread/revert": return this.revertThread(thread()) as T;
+      case "turn/start": return this.startTurn(thread()) as T;
+      case "turn/steer": return this.steer(thread()) as T;
+      case "turn/interrupt": return this.interrupt(thread()) as T;
       case "skills/list": return this.listSkills(params) as T;
       case "model/list": return this.listModels() as T;
       default: throw new Error(`RPC -32601: ${method} is not supported by the Claude engine`);
@@ -378,13 +405,14 @@ export class ClaudeAppServer implements ProviderServer {
     }
   }
 
-  private configure(params: any): ThreadConfig {
+  private configure(params: ClientParams): ThreadConfig {
+    if (typeof params.cwd !== "string" || !params.cwd) throw new Error("A thread needs a working folder (cwd).");
     const roots: string[] = Array.isArray(params.runtimeWorkspaceRoots) ? params.runtimeWorkspaceRoots : [];
     return {
       cwd: params.cwd, roots, instructions: params.developerInstructions ?? "",
-      tools: Array.isArray(params.dynamicTools) ? params.dynamicTools : this.configs.get(params.threadId)?.tools ?? [],
+      tools: Array.isArray(params.dynamicTools) ? params.dynamicTools : (params.threadId && this.configs.get(params.threadId)?.tools) || [],
       model: claudeModel(params.model),
-      effort: this.configs.get(params.threadId)?.effort,
+      effort: params.threadId ? this.configs.get(params.threadId)?.effort : undefined,
     };
   }
 
@@ -397,7 +425,7 @@ export class ClaudeAppServer implements ProviderServer {
   }
 
   /** Lists skills and slash commands from a short-lived Claude Code process that never receives a prompt. */
-  private async listSkills(params: any) {
+  private async listSkills(params: ClientParams) {
     const cwds: string[] = Array.isArray(params?.cwds) && params.cwds.length ? params.cwds : [process.cwd()];
     const input = new InputQueue();
     const abort = new AbortController();
@@ -425,7 +453,7 @@ export class ClaudeAppServer implements ProviderServer {
     }
   }
 
-  private startThread(params: any) {
+  private startThread(params: ClientParams) {
     const thread: JournalThread = { id: randomUUID(), started: false, turns: [] };
     this.threads.set(thread.id, thread);
     this.configs.set(thread.id, this.configure(params));
@@ -433,11 +461,11 @@ export class ClaudeAppServer implements ProviderServer {
     return { thread: { id: thread.id }, modelProvider: claudeProviderId, model: claudeModel(params.model) };
   }
 
-  private resumeThread(params: any) {
+  private resumeThread(params: ThreadParams) {
     const thread = this.threads.get(params.threadId);
     if (!thread || thread.parentThreadId) throw new Error("Claude has no saved session for this task.");
     const config = this.configure(params);
-    config.tools = this.configs.get(thread.id)?.tools ?? params.dynamicTools ?? [];
+    config.tools = this.configs.get(thread.id)?.tools ?? (Array.isArray(params.dynamicTools) ? params.dynamicTools : []);
     this.configs.set(thread.id, config);
     return { thread: { id: thread.id, status: { type: this.runs.has(thread.id) ? "active" : "idle" }, turns: thread.turns },
       initialTurnsPage: { data: thread.turns }, modelProvider: claudeProviderId, model: claudeModel(params.model) };
@@ -456,7 +484,7 @@ export class ClaudeAppServer implements ProviderServer {
    * is the UUID of its prompt in the Claude Code session, so the next query resumes at the session entry before it.
    * Only the conversation is rewound; files the dropped turns changed stay as they are.
    */
-  private async revertThread(params: any) {
+  private async revertThread(params: ThreadParams) {
     const thread = this.threads.get(params.threadId);
     if (!thread || thread.parentThreadId) throw new Error("Claude has no saved session for this task.");
     if (this.runs.has(thread.id)) throw new Error("Stop the running Claude turn before editing a message.");
@@ -490,8 +518,8 @@ export class ClaudeAppServer implements ProviderServer {
       message: { role: "user", content: text }, ...(priority ? { priority } : {}) } as SDKUserMessage;
   }
 
-  private promptText(params: any) {
-    const text = (params.input ?? []).filter((entry: any) => entry?.type === "text").map((entry: any) => entry.text).join("\n\n");
+  private promptText(params: ClientParams) {
+    const text = (params.input ?? []).filter((entry) => entry?.type === "text").map((entry) => entry.text).join("\n\n");
     const context = Object.values(params.additionalContext ?? {}) as { name?: string; value?: string }[];
     return text + context.map(({ name, value }) => `\n\n<${name}>\n${value}\n</${name}>`).join("");
   }
@@ -506,21 +534,23 @@ export class ClaudeAppServer implements ProviderServer {
         const result = await this.request("item/tool/call", {
           threadId, turnId: run.turn.id, tool: spec.name, arguments: args as Record<string, unknown>, namespace: null,
         });
-        const text = (result?.contentItems ?? []).map((item: { text?: string }) => item.text ?? "").join("\n") || result?.error || "";
+        const items: unknown[] = Array.isArray(result?.contentItems) ? result.contentItems : [];
+        const text = items.map((item) => item && typeof item === "object" && "text" in item && typeof item.text === "string" ? item.text : "")
+          .join("\n") || (typeof result?.error === "string" ? result.error : "");
         return { content: [{ type: "text" as const, text }], isError: result?.success !== true };
       }));
     this.toolDefinitions.set(threadId, definitions);
     return createSdkMcpServer({ name: toolServerName, tools: definitions });
   }
 
-  private startTurn(params: any) {
+  private startTurn(params: ThreadParams) {
     const thread = this.threads.get(params.threadId);
     const config = this.configs.get(params.threadId);
     if (!thread || !config) throw new Error("Claude has no open session for this task.");
     if (this.runs.has(thread.id)) throw new Error("A Claude turn is already running for this task.");
     // A turn's model and effort stay with the session for later turns, as on Codex.
     if (params.model !== undefined) config.model = claudeModel(params.model);
-    if (params.effort !== undefined) config.effort = effortLevels.has(params.effort) ? params.effort : undefined;
+    if (params.effort !== undefined) config.effort = isEffortLevel(params.effort) ? params.effort : undefined;
     const implementation = params.sandboxPolicy?.type === "workspaceWrite";
     // The repositories and other folders the user allowed the task to write, with the repositories' Git data.
     const writable: string[] = implementation && Array.isArray(params.sandboxPolicy?.writableRoots) ? params.sandboxPolicy.writableRoots : [];
@@ -558,7 +588,9 @@ export class ClaudeAppServer implements ProviderServer {
         if (typeof response?.context === "string" && response.context) {
           return { continue: true, hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: response.context } };
         }
-      } catch {}
+      } catch {
+        // Instructions are extra context: if Orchestra cannot answer, the tool still runs, and the next tool use asks again.
+      }
       return { continue: true };
     };
     // A finished command may have committed, pushed or added a worktree, so Orchestra checks Git during the turn.
@@ -627,7 +659,7 @@ export class ClaudeAppServer implements ProviderServer {
     return { turn: { id: turn.id, rootTurnId: turn.id, status: "inProgress" } };
   }
 
-  private steer(params: any) {
+  private steer(params: ThreadParams) {
     const run = this.runs.get(params.threadId);
     if (!run || run.turn.id !== params.expectedTurnId || run.finished) throw new Error("There is no active Claude turn to steer.");
     const next = this.userMessage(this.promptText(params), "now");
@@ -637,7 +669,7 @@ export class ClaudeAppServer implements ProviderServer {
     return {};
   }
 
-  private async interrupt(params: any) {
+  private async interrupt(params: ThreadParams) {
     const run = this.runs.get(params.threadId);
     if (!run || run.turn.id !== params.turnId) throw new Error("There is no active Claude turn to stop.");
     await run.query.interrupt();
@@ -703,7 +735,7 @@ export class ClaudeAppServer implements ProviderServer {
         params = { ...base, command, cwd, summary, reason, ...(requestedBy !== undefined ? { requestedBy: requestedBy || "Background agent" } : {}),
           ...(host ?? site ? { networkApprovalContext: { host: host ?? site } } : {}), availableDecisions: decisions };
       }
-      let response: { decision?: unknown; writableRoots?: unknown };
+      let response: RequestResult;
       try {
         response = await this.request(method, params, options.signal);
       } catch {
@@ -730,7 +762,7 @@ export class ClaudeAppServer implements ProviderServer {
     return toolUseId ? run.children.get(toolUseId) : undefined;
   }
 
-  private completeText(run: Run, threadId: string, turn: JournalTurn, id: string, text: string) {
+  private completeText(threadId: string, turn: JournalTurn, id: string, text: string) {
     const existing = turn.items.find((item) => item.id === id);
     if (existing) existing.text = text;
     else turn.items.push({ id, type: "agentMessage", text });
@@ -740,7 +772,7 @@ export class ClaudeAppServer implements ProviderServer {
   private async consume(run: Run) {
     for await (const message of run.query as AsyncIterable<SDKMessage>) {
       if (run.finished) break;
-      this.handle(run, message as any);
+      this.handle(run, message);
       if (run.finished) break;
     }
     if (!run.finished) {
@@ -757,13 +789,13 @@ export class ClaudeAppServer implements ProviderServer {
     return this.runningChildren(run) + run.tasks.size;
   }
 
-  private completeChild(run: Run, child: Child, status: Exclude<TurnStatus, "inProgress">, summary?: string) {
+  private completeChild(child: Child, status: Exclude<TurnStatus, "inProgress">, summary?: string) {
     clearTimeout(child.resumeTimer);
     delete child.resumeTimer;
     child.turn.status = status;
     delete child.ended;
     delete child.summary;
-    if (summary && !child.turn.items.length) this.completeText(run, child.threadId, child.turn, randomUUID(), summary);
+    if (summary && !child.turn.items.length) this.completeText(child.threadId, child.turn, randomUUID(), summary);
     this.save();
     this.emit("turn/completed", { threadId: child.threadId, turn: { id: child.turn.id, rootTurnId: child.turn.id, status } });
   }
@@ -821,7 +853,7 @@ export class ClaudeAppServer implements ProviderServer {
     run.wakeTimer.unref?.();
   }
 
-  private handle(run: Run, message: any) {
+  private handle(run: Run, message: SDKMessage) {
     const thread = this.threads.get(run.threadId)!;
     if ((message.type === "stream_event" || message.type === "assistant") && !message.parent_tool_use_id) this.resume(run);
     if (message.type === "system" && message.subtype === "session_state_changed") {
@@ -878,8 +910,8 @@ export class ClaudeAppServer implements ProviderServer {
       return;
     }
     if (message.type === "system" && message.subtype === "task_updated" && run.tasks.has(message.task_id) &&
-        ["completed", "failed", "killed", "stopped"].includes(message.patch?.status)) {
-      this.taskEnded(run, message.task_id, message.patch.status, message.patch?.error);
+        message.patch?.status && ["completed", "failed", "killed", "stopped"].includes(message.patch.status)) {
+      this.taskEnded(run, message.task_id, message.patch.status, message.patch.error);
       return;
     }
     if (message.type === "system" && message.subtype === "task_notification") {
@@ -896,7 +928,7 @@ export class ClaudeAppServer implements ProviderServer {
         child.summary = message.summary;
         return;
       }
-      this.completeChild(run, child, status, message.summary);
+      this.completeChild(child, status, message.summary);
       this.settled(run);
       return;
     }
@@ -922,7 +954,7 @@ export class ClaudeAppServer implements ProviderServer {
     }
     if (message.type === "assistant") {
       if (message.error) run.error = claudeErrorText(message.error, (message.message?.content ?? [])
-        .filter((block: any) => block.type === "text").map((block: any) => block.text).join(" ") || message.error);
+        .flatMap((block) => block.type === "text" ? [block.text] : []).join(" ") || message.error);
       if (message.error === "authentication_failed" || message.error === "rate_limit") {
         this.emit("error", { threadId: run.threadId, turnId: run.turn.id, error: { message: run.error! }, willRetry: false });
       }
@@ -931,13 +963,13 @@ export class ClaudeAppServer implements ProviderServer {
       for (const block of message.message?.content ?? []) {
         if (block.type !== "text" || !block.text) continue;
         if (child) {
-          this.completeText(run, child.threadId, child.turn, `${message.message.id}:${randomUUID()}`, block.text);
+          this.completeText(child.threadId, child.turn, `${message.message.id}:${randomUUID()}`, block.text);
           continue;
         }
         // Claude Code emits completed text blocks in order, so each one finishes the oldest open streamed block.
         const streamed = run.streamItems.get(message.message.id)?.find((entry) => !entry.done);
         if (streamed) streamed.done = true;
-        this.completeText(run, run.threadId, run.turn, streamed?.id ?? `${message.message.id}:${randomUUID()}`, block.text);
+        this.completeText(run.threadId, run.turn, streamed?.id ?? `${message.message.id}:${randomUUID()}`, block.text);
       }
       return;
     }
@@ -953,7 +985,8 @@ export class ClaudeAppServer implements ProviderServer {
       else if (message.subtype === "success" && !message.is_error && this.stillRunning(run)) this.wait(run);
       else if (message.subtype === "success" && !message.is_error) this.finishTurn(run, "completed");
       else {
-        const detail = (message.errors ?? []).join(" ") || (typeof message.result === "string" ? message.result : "") || run.error || "Claude could not complete the turn.";
+        const detail = ("errors" in message ? message.errors.join(" ") : "") ||
+          ("result" in message && typeof message.result === "string" ? message.result : "") || run.error || "Claude could not complete the turn.";
         this.finishTurn(run, "failed", claudeErrorText(undefined, detail));
       }
     }
@@ -979,7 +1012,7 @@ export class ClaudeAppServer implements ProviderServer {
     if (child?.ended && child.turn.status === "inProgress" && !child.resumeTimer && ![...run.tasks.values()].includes(owner)) {
       child.resumeTimer = setTimeout(() => {
         if (run.finished || !child.ended || child.turn.status !== "inProgress") return;
-        this.completeChild(run, child, child.ended, child.summary);
+        this.completeChild(child, child.ended, child.summary);
         this.settled(run);
       }, this.wakeDelayMs);
       child.resumeTimer.unref?.();

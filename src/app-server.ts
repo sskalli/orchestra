@@ -32,6 +32,18 @@ type Params = {
   error?: { message: string };
   willRetry?: boolean;
   message?: string;
+  // Fields the Claude adapter adds to the same protocol, which the Codex App Server does not send.
+  /** A plain-words headline and reason for an approval card. */
+  summary?: string;
+  /** The background agent that asked for an approval, or "" when its name is unknown. */
+  requestedBy?: string;
+  /** Files a tool reads, for adding repository instructions (`workspace/instructions`). */
+  paths?: unknown;
+  /** The Claude agent a request comes from. */
+  agentId?: string;
+  /** Background subagents and commands a finished turn still waits for (`turn/waiting`). */
+  subagents?: number;
+  commands?: number;
 };
 type Message = { id?: Id; method?: string; params?: Params; result?: unknown; error?: { code: number; message: string } };
 export type Event = Message & { method: string; params: Params };

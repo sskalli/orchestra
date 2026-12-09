@@ -236,7 +236,7 @@ test("a provider retry in one task does not block the other tasks", async (t) =>
 });
 
 test("usage-limit notices clear on another task's success and on an unrelated failure, but not on non-limit errors", async (t) => {
-  const { runtime, fake, agentId, task, send } = await setup(t);
+  const { runtime, fake, task, send } = await setup(t);
   const otherId = String(await runtime.command({ type: "createTask", name: "Other" }));
   const other = () => runtime.snapshot().agents.find(({ id }) => id === otherId)!;
   fake.scripts = ["disk-quota"];

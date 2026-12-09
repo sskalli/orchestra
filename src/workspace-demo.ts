@@ -3,7 +3,7 @@ import type { WorkspaceAgent } from "./workspace-runtime.ts";
 type DemoTask = Pick<WorkspaceAgent, "id" | "name" | "messages"> &
   Partial<Pick<WorkspaceAgent, "parentId" | "nativeChild" | "directTask" | "duty" | "status" | "orchestrator">>;
 
-export function demoTasks(projectId: string): DemoTask[] {
+export function demoTasks(): DemoTask[] {
   const tasks: DemoTask[] = [
     {
       id: "demo-orchestrator",

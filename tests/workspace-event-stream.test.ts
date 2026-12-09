@@ -5,14 +5,15 @@ import { staleStreamMs, watchEventStream, type EventStream } from "../src/worksp
 class FakeStream implements EventStream {
   readyState = 1;
   closed = false;
-  onerror: ((event: unknown) => void) | null = null;
-  onmessage: ((event: { data: string }) => void) | null = null;
-  readonly listeners = new Map<string, (event: { data: string }) => void>();
-  addEventListener(type: string, listener: (event: { data: string }) => void) { this.listeners.set(type, listener); }
+  onerror: ((event: Event) => void) | null = null;
+  onmessage: ((event: MessageEvent<string>) => void) | null = null;
+  readonly listeners = new Map<string, (event: MessageEvent<string>) => void>();
+  addEventListener(type: string, listener: (event: MessageEvent<string>) => void) { this.listeners.set(type, listener); }
   close() { this.closed = true; this.readyState = 2; }
   emit(type: string, data = "{}") {
-    if (type === "message") this.onmessage?.({ data });
-    else this.listeners.get(type)?.({ data });
+    const event = new MessageEvent(type, { data });
+    if (type === "message") this.onmessage?.(event);
+    else this.listeners.get(type)?.(event);
   }
 }
 
@@ -69,7 +70,7 @@ test("the page reconnects a stream that went silent, closed, or was away while t
   assert.equal(streams.length, 3);
 
   // An error alone leaves retrying to the browser.
-  streams[2].onerror?.({});
+  streams[2].onerror?.(new Event("error"));
   assert.equal(connected.at(-1), false);
   assert.equal(streams.length, 3);
 

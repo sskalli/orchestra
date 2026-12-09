@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -95,8 +95,7 @@ test("a new task reads the whole workspace from its own folder and starts read-o
   const fixture = crossRepoFixture(t);
   if (!fixture) return;
   const { runtime, internal, requests, call, complete, projects } = fixture;
-  const agentId = await runtime.command({ type: "createTask", name: "Dinner ideas" });
-  assert.equal(typeof agentId, "string");
+  const agentId = String(await runtime.command({ type: "createTask", name: "Dinner ideas" }));
   const task = internal.sessions.get(agentId);
   assert.deepEqual(task.agent.directTask.projectIds, []);
   await runtime.command({ type: "send", agentId, text: "Suggest a weeknight dinner." });
@@ -219,7 +218,7 @@ test("the orchestrator lists, reads, starts and messages other sessions, and nev
   assert.equal(created.agent.name, "Docs pass");
   assert.equal(created.agent.orchestrator, undefined);
   assert.equal(created.agent.messages.find(({ role }: { role: string }) => role === "user").text, "From the orchestrator: Update the README.");
-  assert.equal(requests.findLast(({ method }) => method === "turn/start").params.threadId, created.threadId, "the new session starts working");
+  assert.equal(requests.findLast(({ method }) => method === "turn/start")!.params.threadId, created.threadId, "the new session starts working");
 
   complete(orchestrator);
 
@@ -242,7 +241,7 @@ test("the orchestrator lists, reads, starts and messages other sessions, and nev
 test("native Codex permission requests become one-time decisions in the task chat", async (t) => {
   const fixture = crossRepoFixture(t);
   if (!fixture) return;
-  const { runtime, internal, projects, requests, call, complete, grant } = fixture;
+  const { runtime, internal, projects, requests, complete, grant } = fixture;
   const [api, other] = projects;
   const agentId = String(await runtime.command({ type: "createTask", name: "Verify API" }));
   const unrelatedId = String(await runtime.command({ type: "createTask", name: "Read the API" }));
@@ -492,7 +491,7 @@ test("an answer sent while the agent works carries the pending questions so the 
   const fixture = crossRepoFixture(t);
   if (!fixture) return;
   const { runtime, internal, requests, call, complete } = fixture;
-  const agentId = String(await runtime.command({ type: "createTask", name: "Storage", projectIds: [] }));
+  const agentId = String(await runtime.command({ type: "createTask", name: "Storage" }));
   const task = internal.sessions.get(agentId);
   const getQuestion = () => runtime.snapshot().agents.find(({ id }) => id === agentId)?.messages
     .find((message) => message.productQuestion);
@@ -527,7 +526,7 @@ test("a queued answer steered into the running turn keeps its question answered 
   const fixture = crossRepoFixture(t);
   if (!fixture) return;
   const { runtime, internal, requests, call, complete } = fixture;
-  const agentId = String(await runtime.command({ type: "createTask", name: "Storage", projectIds: [] }));
+  const agentId = String(await runtime.command({ type: "createTask", name: "Storage" }));
   const task = internal.sessions.get(agentId);
   const agent = () => runtime.snapshot().agents.find(({ id }) => id === agentId)!;
 

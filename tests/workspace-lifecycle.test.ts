@@ -81,7 +81,7 @@ test("renaming preserves the previous name if the workspace cannot save", async 
     usagePath: "",
     save: () => { throw new Error("Fixture disk full"); },
   };
-  const { runtime, internal } = fixture({ cwd: process.cwd(), store });
+  const { runtime, internal } = fixture({ cwd: process.cwd(), store: store as never });
   internal.storageReady = true;
   try {
     await assert.rejects(runtime.command({ type: "rename", agentId: "pm", name: "Unsaved name" }), /could not save the task name/i);
@@ -288,7 +288,7 @@ for (const action of ["archive", "restore", "delete"] as const) {
         saved = structuredClone(sessions);
       },
     };
-    const { runtime, internal } = fixture({ cwd: process.cwd(), store });
+    const { runtime, internal } = fixture({ cwd: process.cwd(), store: store as never });
     internal.storageReady = true;
     // No provider is needed: this test isolates atomic saved-state changes.
     internal.state.provider.state = "signed-out";

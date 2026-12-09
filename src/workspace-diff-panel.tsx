@@ -211,7 +211,7 @@ function Counts({ additions, deletions }: { additions: number; deletions: number
   </span>;
 }
 
-function FileDiff({ group, file, id }: { group: DiffGroup; file: DiffFile; id: string }) {
+function FileDiff({ file, id }: { file: DiffFile; id: string }) {
   const { name, directory } = splitPath(file.path);
   const shownLines = file.lines.filter(([kind]) => kind !== "@").length;
   return <section className="sw-diff-file" id={id} aria-label={`${statusNames[file.status]} ${file.path}`}>
@@ -487,7 +487,7 @@ export function DiffPanel({ agent, open, layout, tab, onTab, resizing, resizeHan
         {group.mode === "checkout" && <p className="sw-diff-note">Edits in the local checkout. Uncommitted changes that were already there are included.</p>}
         {treeFiles(groupTree(group)).map((file) => {
           const key = fileKey(group, file);
-          return <div key={key} data-file-key={key}><FileDiff group={group} file={file} id={`diff-${key}`} /></div>;
+          return <div key={key} data-file-key={key}><FileDiff file={file} id={`diff-${key}`} /></div>;
         })}
         {group.moreFiles ? <p className="sw-diff-note">{group.moreFiles} more changed files are not shown.</p> : null}
       </div>)}

@@ -7,7 +7,7 @@ import { isSvgDocument, remarkSvgHtml, svgImageUrl, withSvgNamespaces } from "..
 
 type Node = { type: string; value?: string; lang?: string; children?: Node[] };
 function parse(markdown: string): Node {
-  const processor = unified().use(remarkParse).use(remarkGfm).use(remarkSvgHtml);
+  const processor = unified().use(remarkParse).use(remarkGfm).use(remarkSvgHtml as never); // Typed for react-markdown, which accepts looser plugin types than unified.
   return processor.runSync(processor.parse(markdown), markdown) as Node;
 }
 const shape = (node: Node): unknown => node.type === "code" ? { code: node.lang, value: node.value }

@@ -6,9 +6,9 @@ const closedState = 2;
 /** The parts of EventSource the workspace uses, so tests can pass a fake. */
 export type EventStream = {
   readonly readyState: number;
-  onerror: ((event: unknown) => void) | null;
-  onmessage: ((event: { data: string }) => void) | null;
-  addEventListener(type: string, listener: (event: { data: string }) => void): void;
+  onerror: ((event: Event) => void) | null;
+  onmessage: ((event: MessageEvent<string>) => void) | null;
+  addEventListener(type: string, listener: (event: MessageEvent<string>) => void): void;
   close(): void;
 };
 

@@ -25,3 +25,7 @@ When a repository becomes writable for a task, Orchestra snapshots its local che
 ## Local state
 
 Persist direct task history and enough queue and thread information to resume after restart. Files dropped on a composer are uploaded to the local server, stored privately in their own folder under the workspace state's attachments directory, and shown as pills; sending adds their absolute paths to the message. A file removed from a message before it is sent is deleted; files of sent messages stay. They are never served back. Codex sandboxes already read them, and the Claude engine lets read-only tools open them without a prompt. Track model settings and usage separately from workspace state. Browser preferences hold drafts, the panel layout and widths, and the session list's view, filter and sort. Isolate live workspaces by their repository identity and Codex provider.
+
+## Checks
+
+`npm run check` type-checks the whole project with `tsc` in strict mode (`npm run typecheck`), builds the workspace and runs the tests. Node runs the TypeScript files directly by stripping types, so only `tsc` catches type errors and names left pointing at deleted code. CI (`.github/workflows/ci.yml`) runs the same steps on Node 22 and 24 for every push to `main` and every pull request.

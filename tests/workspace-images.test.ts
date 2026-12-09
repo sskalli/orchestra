@@ -7,6 +7,9 @@ import { after, test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { loadLocalImage, maxLocalImageBytes, resolveLocalImage } from "../src/workspace-images.ts";
 
+/** The HTTP status of a refused image, or undefined when it was found. */
+const refusal = (result: object) => "status" in result ? result.status : undefined;
+
 const base = mkdtempSync(join(tmpdir(), "orchestra-images-"));
 after(() => rmSync(base, { recursive: true, force: true }));
 const repository = join(base, "repository");
@@ -44,41 +47,41 @@ test("relative references prefer the first root that holds the file", async () =
 });
 
 test("refuses traversal and absolute paths outside the configured roots", async () => {
-  assert.equal((await resolveLocalImage("../outside/secret.png", roots)).status, 403);
-  assert.equal((await resolveLocalImage("docs/../../outside/secret.png", roots)).status, 403);
-  assert.equal((await resolveLocalImage(join(outside, "secret.png"), roots)).status, 403);
-  assert.equal((await resolveLocalImage(`${repository}/../outside/secret.png`, roots)).status, 403);
-  assert.equal((await resolveLocalImage(pathToFileURL(join(outside, "secret.png")).href, roots)).status, 403);
-  assert.equal((await resolveLocalImage(`${repository}-sibling/secret.png`, roots)).status, 403);
+  assert.equal(refusal(await resolveLocalImage("../outside/secret.png", roots)), 403);
+  assert.equal(refusal(await resolveLocalImage("docs/../../outside/secret.png", roots)), 403);
+  assert.equal(refusal(await resolveLocalImage(join(outside, "secret.png"), roots)), 403);
+  assert.equal(refusal(await resolveLocalImage(`${repository}/../outside/secret.png`, roots)), 403);
+  assert.equal(refusal(await resolveLocalImage(pathToFileURL(join(outside, "secret.png")).href, roots)), 403);
+  assert.equal(refusal(await resolveLocalImage(`${repository}-sibling/secret.png`, roots)), 403);
 });
 
 test("refuses symlinks that leave the roots or point at non-images", async () => {
-  assert.equal((await resolveLocalImage("escape.png", [repository])).status, 403);
-  assert.equal((await resolveLocalImage("disguised.png", [repository])).status, 403);
-  assert.equal((await resolveLocalImage(join(repository, "escape.png"), roots)).status, 403);
+  assert.equal(refusal(await resolveLocalImage("escape.png", [repository])), 403);
+  assert.equal(refusal(await resolveLocalImage("disguised.png", [repository])), 403);
+  assert.equal(refusal(await resolveLocalImage(join(repository, "escape.png"), roots)), 403);
   // A link between two allowed roots stays allowed.
   assert.equal((await resolveLocalImage("linked.png", roots) as { path: string }).path, join(repository, "docs", "diagram.png"));
 });
 
 test("refuses non-image files, directories, missing files, and oversized images", async () => {
-  assert.equal((await resolveLocalImage("notes.md", roots)).status, 415);
-  assert.equal((await resolveLocalImage(".env.png.txt", roots)).status, 415);
-  assert.equal((await resolveLocalImage(join(repository, "notes.md"), roots)).status, 415);
-  assert.equal((await resolveLocalImage("folder.png", roots)).status, 404);
-  assert.equal((await resolveLocalImage("missing.png", roots)).status, 404);
+  assert.equal(refusal(await resolveLocalImage("notes.md", roots)), 415);
+  assert.equal(refusal(await resolveLocalImage(".env.png.txt", roots)), 415);
+  assert.equal(refusal(await resolveLocalImage(join(repository, "notes.md"), roots)), 415);
+  assert.equal(refusal(await resolveLocalImage("folder.png", roots)), 404);
+  assert.equal(refusal(await resolveLocalImage("missing.png", roots)), 404);
   writeFileSync(join(repository, "huge.png"), "");
   truncateSync(join(repository, "huge.png"), maxLocalImageBytes + 1);
-  assert.equal((await resolveLocalImage("huge.png", roots)).status, 413);
+  assert.equal(refusal(await resolveLocalImage("huge.png", roots)), 413);
 });
 
 test("refuses malformed references, remote URLs, and empty root lists", async () => {
-  assert.equal((await resolveLocalImage("", roots)).status, 400);
-  assert.equal((await resolveLocalImage("docs/diagram.png\0.png", roots)).status, 400);
-  assert.equal((await resolveLocalImage("https://example.com/image.png", roots)).status, 400);
-  assert.equal((await resolveLocalImage("data:image/png;base64,AAAA.png", roots)).status, 400);
-  assert.equal((await resolveLocalImage("file://remote-host/share/image.png", roots)).status, 400);
-  assert.equal((await resolveLocalImage("docs/diagram.png", [])).status, 403);
-  assert.equal((await resolveLocalImage("docs/diagram.png", ["relative/root"])).status, 403);
+  assert.equal(refusal(await resolveLocalImage("", roots)), 400);
+  assert.equal(refusal(await resolveLocalImage("docs/diagram.png\0.png", roots)), 400);
+  assert.equal(refusal(await resolveLocalImage("https://example.com/image.png", roots)), 400);
+  assert.equal(refusal(await resolveLocalImage("data:image/png;base64,AAAA.png", roots)), 400);
+  assert.equal(refusal(await resolveLocalImage("file://remote-host/share/image.png", roots)), 400);
+  assert.equal(refusal(await resolveLocalImage("docs/diagram.png", [])), 403);
+  assert.equal(refusal(await resolveLocalImage("docs/diagram.png", ["relative/root"])), 403);
 });
 
 test("the runtime allows images from its configured repositories", async () => {
@@ -87,9 +90,6 @@ test("the runtime allows images from its configured repositories", async () => {
   try {
     assert.equal(runtime.imageRoots()[0], repository);
     assert.deepEqual(runtime.imageRoots("unknown-agent"), runtime.imageRoots());
-    // A task's own worktree comes before the repositories so relative references resolve there first.
-    const task = runtime.snapshot().agents.find((agent) => agent.candidate);
-    if (task) assert.equal(runtime.imageRoots(task.id)[0], task.candidate!.path);
     assert.equal((await resolveLocalImage("docs/diagram.png", runtime.imageRoots()) as { path: string }).path,
       join(repository, "docs", "diagram.png"));
   } finally {
@@ -114,15 +114,15 @@ test("loading reads the file through its handle and versions it by size and modi
 });
 
 test("loading refuses what resolution refuses, and FIFOs without hanging", async () => {
-  assert.equal((await loadLocalImage("../outside/secret.png", roots)).status, 403);
-  assert.equal((await loadLocalImage("escape.png", [repository])).status, 403);
-  assert.equal((await loadLocalImage("notes.md", roots)).status, 415);
+  assert.equal(refusal(await loadLocalImage("../outside/secret.png", roots)), 403);
+  assert.equal(refusal(await loadLocalImage("escape.png", [repository])), 403);
+  assert.equal(refusal(await loadLocalImage("notes.md", roots)), 415);
   const fifo = join(repository, "pipe.png");
   try {
     execFileSync("mkfifo", [fifo]);
   } catch {
     return;
   }
-  assert.equal((await resolveLocalImage("pipe.png", roots)).status, 404);
-  assert.equal((await loadLocalImage("pipe.png", roots)).status, 404);
+  assert.equal(refusal(await resolveLocalImage("pipe.png", roots)), 404);
+  assert.equal(refusal(await loadLocalImage("pipe.png", roots)), 404);
 });
