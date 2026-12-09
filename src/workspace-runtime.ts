@@ -7,10 +7,9 @@ import { homedir, tmpdir } from "node:os";
 import { AppServer, codexCommand, safeError, type ProviderServer } from "./app-server.ts";
 import { ClaudeAppServer, claudeProviderId } from "./claude-app-server.ts";
 import { toolCacheFolders } from "./workspace-permissions.ts";
-import { agentColorPattern, randomAgentColor } from "./workspace-agent-appearance.ts";
 import type { Event, Id, Thread, Turn } from "./app-server.ts";
 import { deleteRef, describeGitActivity, forkPoint, listWorktrees, readRefState, snapshotCheckout } from "./workspace-git-activity.ts";
-import { commandPaths, discoverRepositories, insideFolder, instructionContext, instructionFiles, realLocation, repositoryContaining } from "./workspace-repositories.ts";
+import { commandFolders, commandPaths, discoverRepositories, insideFolder, instructionContext, instructionFiles, realLocation, repositoryContaining } from "./workspace-repositories.ts";
 import type { WorkspaceRepository } from "./workspace-repositories.ts";
 import type { RefState } from "./workspace-git-activity.ts";
 import { chooseModelSettings, modelOptions, newTaskEffortFor, recordReportedModel, selectModelSettings, turnModelParams, validateEffort, withDefaultEffort } from "./workspace-models.ts";
@@ -23,6 +22,8 @@ import type { ProviderSkillsResponse, WorkspaceSkill } from "./workspace-skills.
 import type { WorkspaceProject } from "./workspace-projects.ts";
 import { messageLength, messageLengthProblem } from "./workspace-chat-recovery.ts";
 import type { DiffSource } from "./workspace-diff.ts";
+import { sessionActivity } from "./workspace-session-summary.ts";
+import { needsUserInput } from "./workspace-status.ts";
 
 export type AgentStatus = "idle" | "working" | "attention" | "done" | "error" | "notice";
 export type AgentRole = "worker";
@@ -82,10 +83,15 @@ export type WorkspaceAgent = {
    * allowed it to write, and `folder` is its own working folder, fixed for the task so its sessions can resume.
    */
   directTask?: { projectIds: string[]; folder?: string };
+  /** The workspace's orchestrator chat: an ordinary task the UI keeps in its own panel. At most one is active. */
+  orchestrator?: true;
   /** Folders outside the workspace repositories that the user allowed this task to write for the rest of the task. */
   grantedPaths?: string[];
-  /** A subagent's node color, as #rrggbb, picked at random when it appears. Main chats are always green. */
-  color?: string;
+  /**
+   * Hosts the user allowed this task to reach for the rest of the task, separately from what it may write. `*` is a
+   * network approval that named no host; Codex can only turn the whole network on or off, so any entry turns it on there.
+   */
+  grantedHosts?: string[];
   /** The commit each writable checkout had when the task could first write it, to show the task's edits there. */
   checkoutBases?: { projectId: string; base: string }[];
   /** Linked worktrees that appeared while the task or its subagents ran, with the commit each one forked from. */
@@ -99,6 +105,8 @@ export type WorkspaceAgent = {
   canCancel?: boolean;
   /** The agent ended its response and its turn stays open for this many background subagents. */
   awaitingSubagents?: number;
+  /** The agent ended its response and its turn stays open for this many background commands. */
+  awaitingCommands?: number;
   /** The provider is retrying this task's current turn, for example after a dropped stream. */
   reconnecting?: string;
   archivedAt?: number;
@@ -110,21 +118,22 @@ export type WorkspaceSnapshot = {
   project: { name: string; path: string };
   modelProvider: string;
   projects: WorkspaceProject[];
+  /** The repositories in the workspace folders, including those found inside a plain folder; the topbar filters by them. */
+  repositories?: WorkspaceProject[];
   workspaceKey: string;
   provider: { name: WorkspaceProvider; state: "demo" | "connecting" | "ready" | "signed-out" | "error" | "usage-limit"; message?: string };
   agents: WorkspaceAgent[];
   usage?: Omit<ReturnType<WorkspaceUsage["summary"]>, "byRun"> & { issue?: string };
 };
-export type AgentSignal = { id: string; senderId: string; recipientId: string };
 export type WorkspaceCommand =
-  | { type: "createTask"; name: string; model?: string | null; effort?: string | null }
+  | { type: "createTask"; name: string; model?: string | null; effort?: string | null; orchestrator?: boolean }
   | { type: "setModel"; agentId: string; model?: string | null; effort?: string | null }
   | { type: "answerProductQuestion"; agentId: string; questionId: string; text: string }
   | { type: "resolveProductQuestion"; agentId: string; questionId: string }
   | { type: "resolveCommandApproval"; agentId: string; requestId: string; decision: ApprovalChoice }
   | { type: "send" | "steer"; agentId: string; text: string }
   | { type: "editMessage"; agentId: string; messageId: string; text: string }
-  | { type: "deleteQueuedMessage"; agentId: string; messageId: string }
+  | { type: "deleteQueuedMessage" | "steerQueuedMessage"; agentId: string; messageId: string }
   | { type: "resumeQueue" | "cancel" | "restore" | "delete"; agentId: string }
   | { type: "rename"; agentId: string; name: string }
   | { type: "archive"; agentId: string; stopRunning?: boolean };
@@ -140,6 +149,8 @@ type Run = {
   interrupting?: boolean;
   /** Background subagents the provider is still running after the agent ended its response. */
   awaitingSubagents?: number;
+  /** Background commands the provider is still running after the agent ended its response. */
+  awaitingCommands?: number;
   demoTimer?: ReturnType<typeof setTimeout>;
 };
 type ApprovalResponses = { approve?: object; approveForSession?: object & Record<string, unknown>; decline: object };
@@ -227,6 +238,41 @@ const decisionTool = {
     required: ["question"], additionalProperties: false },
 };
 
+// The orchestrator's view of the workspace: it can see, start and message the other sessions, never decide for the user.
+const sessionIdSchema = { type: "string", description: "A session ID from list_sessions." };
+const listSessionsTool = {
+  type: "function", deferLoading: false, name: "list_sessions",
+  description: "List the workspace's active sessions (not this one): status, what each is doing or waiting for, subagents, and the repositories each may write.",
+  inputSchema: { type: "object", properties: {}, additionalProperties: false },
+};
+const readSessionTool = {
+  type: "function", deferLoading: false, name: "read_session",
+  description: "Read a session's latest messages and anything it is waiting on the user for.",
+  inputSchema: { type: "object", properties: { sessionId: sessionIdSchema,
+    messages: { type: "integer", minimum: 1, maximum: 30, description: "How many recent messages to return; 8 by default." } },
+    required: ["sessionId"], additionalProperties: false },
+};
+const startSessionTool = {
+  type: "function", deferLoading: false, name: "start_session",
+  description: "Start a new session with a short name and its first message. It appears in the user's session list and works on its own.",
+  inputSchema: { type: "object", properties: { name: { type: "string" }, message: { type: "string" } },
+    required: ["name", "message"], additionalProperties: false },
+};
+const messageSessionTool = {
+  type: "function", deferLoading: false, name: "message_session",
+  description: "Send a message to another session. It is queued if that session is busy. It never answers that session's questions or approvals.",
+  inputSchema: { type: "object", properties: { sessionId: sessionIdSchema, message: { type: "string" } },
+    required: ["sessionId", "message"], additionalProperties: false },
+};
+const orchestratorTools = [listSessionsTool, readSessionTool, startSessionTool, messageSessionTool];
+const orchestratorInstructions = " You are this workspace's orchestrator chat. Besides your own work, you can coordinate the user's other sessions: " +
+  "list_sessions shows them, read_session reads one, start_session starts a new one for a separate piece of work, and message_session sends one a message. " +
+  "Messages you send are marked as coming from the orchestrator. Questions and permission requests from sessions are the user's to answer: " +
+  "tell the user what is waiting and where, and never answer them yourself unless the user gave you the answer. " +
+  "Start a session only when the user asks for one or agrees, and keep its first message self-contained. Refer to sessions by name.";
+const fromOrchestrator = (text: string) => `From the orchestrator: ${text}`;
+const shorten = (text: string, limit: number) => text.length > limit ? `${text.slice(0, limit - 1).trimEnd()}…` : text;
+
 function message(role: WorkspaceMessage["role"], text: string, kind?: SystemMessageKind, createdAt: number | null = Date.now()): WorkspaceMessage {
   return { id: randomUUID(), role, text, ...(createdAt === null ? {} : { createdAt }), ...(kind ? { kind } : {}) };
 }
@@ -293,6 +339,9 @@ function permissionPaths(raw: unknown) {
   };
 }
 
+/** What an approval card shows for a network request that names no host. */
+const networkAccessLabel = "Network access";
+
 function networkHost(context: unknown) {
   const host = (context as { host?: unknown } | null | undefined)?.host;
   return typeof host === "string" && host && !unsafeDisplayText.test(host) ? host : undefined;
@@ -355,7 +404,6 @@ export class WorkspaceRuntime {
   private readonly sessions = new Map<string, AgentSession>();
   private readonly threadSessions = new Map<string, AgentSession>();
   private readonly listeners = new Set<(snapshot: WorkspaceSnapshot) => void>();
-  private readonly signalListeners = new Set<(signal: AgentSignal) => void>();
   private server?: ProviderServer;
   private readonly engine: WorkspaceProvider;
   private readonly engineName: string;
@@ -492,11 +540,6 @@ export class WorkspaceRuntime {
     return () => { this.listeners.delete(listener); };
   }
 
-  subscribeSignals(listener: (signal: AgentSignal) => void) {
-    this.signalListeners.add(listener);
-    return () => { this.signalListeners.delete(listener); };
-  }
-
   async start() {
     if (this.started || this.closed) return;
     this.started = true;
@@ -521,6 +564,8 @@ export class WorkspaceRuntime {
     } catch {
       this.usageIssue = "Usage tracking is unavailable because its local records could not be read.";
     }
+    // The topbar lists the repositories found in the workspace folders without waiting for the first turn.
+    void this.refreshRepositories();
     const server: ProviderServer = this.createServer?.() ?? (this.engine === "claude"
       ? new ClaudeAppServer(this.store?.claudeJournalPath, undefined, { readableRoots: [...(this.store ? [this.store.attachmentsPath] : []), ...this.projects.map(({ path }) => path)] })
       : new AppServer(this.state.project.path));
@@ -587,7 +632,6 @@ export class WorkspaceRuntime {
     this.closed = true;
     for (const session of this.sessions.values()) clearTimeout(session.run?.demoTimer);
     this.listeners.clear();
-    this.signalListeners.clear();
     try {
       await this.server?.close();
     } finally {
@@ -645,6 +689,10 @@ export class WorkspaceRuntime {
       if (!session.agent.queuePaused || !session.queue.length || session.run) throw new Error("There is no paused queue to resume.");
       session.agent.queuePaused = false;
       this.drain(session);
+      return;
+    }
+    if (command.type === "steerQueuedMessage") {
+      await this.steerQueuedMessage(session, command.messageId);
       return;
     }
     if (command.type !== "send" && command.type !== "steer" && command.type !== "answerProductQuestion" && command.type !== "editMessage") {
@@ -744,6 +792,48 @@ export class WorkspaceRuntime {
   }
 
   /**
+   * Sends a queued message into the running turn instead of waiting for it to end. It leaves the queue while the steer
+   * is in flight, so the turn ending meanwhile does not also start it; a rejected steer puts it back in its place.
+   */
+  private async steerQueuedMessage(session: AgentSession, messageId: string) {
+    const entry = this.queuedMessage(session, messageId);
+    const run = session.run;
+    if (!session.agent.canSteer || !run || (!this.demo && !run.turn)) throw new Error("There is no active turn to steer.");
+    const queueIndex = session.queue.indexOf(entry);
+    session.queue.splice(queueIndex, 1);
+    let warning: string | undefined;
+    if (!this.demo) {
+      try {
+        const steerInput = await this.userInput(session, this.answerInput(session, entry), entry.text);
+        await this.server!.call("turn/steer", { threadId: session.threadId, expectedTurnId: run.turn!.id, input: steerInput,
+          ...this.steerContext(session, entry) });
+      } catch (error) {
+        if (errorText(error) === "Timed out calling turn/steer") {
+          warning = `${this.engineName} did not acknowledge this steering message. It may have received it; avoid resending until the turn result is clear.`;
+        } else {
+          session.queue.splice(Math.min(queueIndex, session.queue.length), 0, entry);
+          if (!this.drain(session)) this.update(session, false);
+          throw new Error(session.run === run
+            ? `${this.engineName} did not take the message, so it stays queued. ${errorText(error)}`
+            : "The turn ended before the message reached it, so it stays queued.");
+        }
+      }
+    } else {
+      this.scheduleDemo(session, run);
+    }
+    // The agent reads it now, so it moves to the end of the conversation.
+    const messages = session.agent.messages;
+    const position = messages.indexOf(entry);
+    if (position >= 0) messages.splice(position, 1);
+    delete entry.state;
+    entry.createdAt = Date.now();
+    messages.push(entry);
+    if (warning) messages.push(message("system", warning, "warning"));
+    if (!session.queue.length) session.agent.queuePaused = false;
+    this.update(session);
+  }
+
+  /**
    * Rewinds the conversation to just before a user message that started a turn, then sends the edited text as a new
    * turn. The provider drops that turn and every later one from the thread; files on disk are not reverted.
    */
@@ -783,7 +873,7 @@ export class WorkspaceRuntime {
 
   /** A turn kept open only for background subagents takes new messages now instead of queueing them behind the subagents. */
   private acceptsLiveMessages(session: AgentSession) {
-    return Boolean(!this.demo && session.run?.turn && session.run.awaitingSubagents && session.agent.canSteer &&
+    return Boolean(!this.demo && session.run?.turn && (session.run.awaitingSubagents || session.run.awaitingCommands) && session.agent.canSteer &&
       !session.agent.queuePaused && !session.queue.length);
   }
 
@@ -792,7 +882,8 @@ export class WorkspaceRuntime {
     if (!run?.turn || !this.acceptsLiveMessages(session)) return false;
     try {
       const steerInput = await this.userInput(session, text, entry.text);
-      await this.server!.call("turn/steer", { threadId: session.threadId, expectedTurnId: run.turn.id, input: steerInput });
+      await this.server!.call("turn/steer", { threadId: session.threadId, expectedTurnId: run.turn.id, input: steerInput,
+        ...this.steerContext(session, entry) });
     } catch {
       return false;
     }
@@ -889,10 +980,14 @@ export class WorkspaceRuntime {
     return this.modelCatalogRequest;
   }
 
-  private async createDirectTask(name: string, choice: { model?: string | null; effort?: string | null } = {}) {
+  private async createDirectTask(name: string, choice: { model?: string | null; effort?: string | null; orchestrator?: boolean } = {}) {
     if (!this.available || this.demo || this.storageFailed) {
       throw new Error(`${this.engineName} must be ready to create a task.`);
     }
+    // Asking twice for the orchestrator, for example from two windows, opens the same chat.
+    const orchestrator = choice.orchestrator ? [...this.sessions.values()]
+      .find((entry) => entry.agent.orchestrator && this.isActive(entry)) : undefined;
+    if (orchestrator) return orchestrator.agent.id;
     const title = this.taskName(name);
     if ([...this.sessions.values()].filter((entry) => this.isActive(entry)).length >= 30) {
       throw new Error("The workspace has reached its 30-session limit.");
@@ -906,6 +1001,7 @@ export class WorkspaceRuntime {
     const session = this.createAgent(randomUUID(), title, "worker");
     const folder = this.store ? join(this.store.taskFoldersPath, session.agent.id) : join(tmpdir(), "orchestra-tasks", session.agent.id);
     session.agent.directTask = { projectIds: [], folder };
+    if (choice.orchestrator) session.agent.orchestrator = true;
     session.agent.modelSettings = modelSettings;
     try {
       mkdirSync(folder, { recursive: true, mode: 0o700 });
@@ -977,6 +1073,10 @@ export class WorkspaceRuntime {
     const affected = this.subtree(root);
     if (command.type === "restore") {
       if (!root.agent.archivedAt) throw new Error("This agent is not archived.");
+      // The workspace has one orchestrator chat at a time.
+      if (root.agent.orchestrator && [...this.sessions.values()].some((entry) => entry.agent.orchestrator && this.isActive(entry))) {
+        throw new Error("Archive the current orchestrator chat before restoring this one.");
+      }
     }
     if (affected.some((entry) => entry.agent.lifecycleBusy || entry.opening)) throw new Error("Wait for the current lifecycle or conversation-opening operation to finish.");
     if (command.type !== "restore" && affected.some((entry) => entry.recovery || /active (?:writer|turn)|still be running|unresolved|not acknowledged/i.test(entry.agent.unavailableReason ?? ""))) {
@@ -1127,14 +1227,6 @@ export class WorkspaceRuntime {
     }
   }
 
-  private signal(senderId: string, recipientId: string) {
-    if (this.closed || senderId === recipientId) return;
-    const signal = { id: randomUUID(), senderId, recipientId };
-    for (const listener of this.signalListeners) {
-      try { listener(signal); } catch { this.signalListeners.delete(listener); }
-    }
-  }
-
   private update(session: AgentSession, save = true) {
     session.agent.queueDepth = session.queue.length;
     const running = Boolean(session.run?.turn || (this.demo && session.run));
@@ -1201,13 +1293,14 @@ export class WorkspaceRuntime {
     for (const { agent, threadId, run, toolVersion } of saved) {
       const session = this.createAgent(agent.id, agent.name, "worker", agent.parentId, agent.goal);
       Object.assign(session.agent, agent, {
-        projectId: agent.projectId, canSteer: false, canCancel: false, lifecycleBusy: undefined, awaitingSubagents: undefined, reconnecting: undefined,
+        projectId: agent.projectId, canSteer: false, canCancel: false, lifecycleBusy: undefined, awaitingSubagents: undefined, awaitingCommands: undefined, reconnecting: undefined,
       });
       session.threadId = agent.nativeChild || agent.archivedAt || run || hasSubmittedMessage(agent) ? threadId : undefined;
       session.toolVersion = toolVersion;
       session.recovery = run;
       session.queue = agent.messages.filter((entry) => entry.state === "queued");
-      if (session.agent.color !== undefined && !agentColorPattern.test(String(session.agent.color))) delete session.agent.color;
+      // Earlier versions stored a map color for each subagent.
+      delete (session.agent as { color?: unknown }).color;
       for (const entry of agent.messages) {
         if (entry.commandApproval?.status === "pending") entry.commandApproval.status = "expired";
         if (entry.state === "streaming" || entry.id === run?.messageId) entry.state = "failed";
@@ -1243,6 +1336,8 @@ export class WorkspaceRuntime {
         ...this.threadPermissions(),
         config: workspaceThreadConfig,
         developerInstructions: this.instructions(session),
+        // Codex keeps a thread's tools; the Claude engine needs them again after a restart.
+        ...(this.engine === "claude" && toolVersion === taskToolVersion ? { dynamicTools: this.taskTools(session) } : {}),
         excludeTurns: true,
         initialTurnsPage: { limit: 8, itemsView: "full" },
       });
@@ -1332,9 +1427,83 @@ export class WorkspaceRuntime {
 
   /** Reads the workspace folders' repositories again, once at a time, so checkouts added since are known. */
   private refreshRepositories() {
-    this.repositoryScan ??= discoverRepositories(this.projects).then((found) => { this.repositories = found; })
+    this.repositoryScan ??= discoverRepositories(this.projects).then((found) => {
+      this.repositories = found;
+      // A folder holding no repository still shows, so the topbar never loses a configured folder.
+      const listed = [...found.map(({ id, path }) => ({ id, path })),
+        ...this.projects.filter((project) => !found.some((repository) => repository.projectId === project.id))]
+        .sort((a, b) => a.id.localeCompare(b.id));
+      if (JSON.stringify(listed) !== JSON.stringify(this.state.repositories)) {
+        this.state.repositories = listed;
+        this.publish(false);
+      }
+    })
       .catch(() => {}).finally(() => { this.repositoryScan = undefined; });
     return this.repositoryScan;
+  }
+
+  /** The tools a task's thread starts with; the orchestrator also gets the session tools. */
+  private taskTools(session: AgentSession) {
+    return [decisionTool, resolveQuestionTool, ...(session.agent.orchestrator ? orchestratorTools : [])];
+  }
+
+  /** The sessions the orchestrator can see and message: every other active task, without subagents. */
+  private coordinatedSession(id: unknown) {
+    const session = typeof id === "string" ? this.sessions.get(id) : undefined;
+    if (!session || !session.agent.directTask || session.agent.orchestrator || !this.isActive(session)) {
+      throw new Error("No active session has that ID. Use list_sessions for the current IDs.");
+    }
+    return session;
+  }
+
+  private sessionSummary(session: AgentSession) {
+    const { agent } = session;
+    const children = this.subtree(session).filter((entry) => entry !== session);
+    const pending = agent.messages.filter(needsUserInput);
+    const last = agent.messages.findLast(({ createdAt }) => createdAt)?.createdAt;
+    return {
+      sessionId: agent.id, name: agent.name, status: agent.status,
+      activity: sessionActivity(agent).text,
+      ...(pending.length ? { waitingForUser: pending.map((entry) => entry.commandApproval ? "approval" : "question") } : {}),
+      ...(agent.queueDepth ? { queuedMessages: agent.queueDepth } : {}),
+      subagents: children.length, workingSubagents: children.filter(({ agent: child }) => child.status === "working").length,
+      writableRepositories: agent.directTask?.projectIds ?? [],
+      ...(last ? { lastActivity: new Date(last).toISOString() } : {}),
+    };
+  }
+
+  private async orchestratorTool(tool: string, args: Record<string, unknown> | undefined) {
+    if (tool === listSessionsTool.name) {
+      const sessions = [...this.sessions.values()].filter((entry) => entry.agent.directTask && !entry.agent.orchestrator && this.isActive(entry));
+      return JSON.stringify({ sessions: sessions.map((entry) => this.sessionSummary(entry)) });
+    }
+    if (tool === readSessionTool.name) {
+      const session = this.coordinatedSession(args?.sessionId);
+      const count = typeof args?.messages === "number" && Number.isInteger(args.messages) ? Math.max(1, Math.min(30, args.messages)) : 8;
+      const messages = session.agent.messages.filter(({ text }) => text.trim()).slice(-count).map((entry) => ({
+        role: entry.role, text: shorten(entry.text.trim(), 1500),
+        ...(entry.productQuestion?.status === "pending" ? { pendingQuestion: true } : {}),
+        ...(entry.commandApproval?.status === "pending" ? { pendingApproval: true } : {}),
+        ...(entry.state === "queued" ? { queued: true } : {}),
+        ...(entry.createdAt ? { at: new Date(entry.createdAt).toISOString() } : {}),
+      }));
+      return JSON.stringify({ ...this.sessionSummary(session), messages });
+    }
+    const text = typeof args?.message === "string" ? args.message.trim() : "";
+    if (!text) throw new Error("Provide the message to send.");
+    if (tool === startSessionTool.name) {
+      const name = typeof args?.name === "string" ? args.name : "";
+      const id = String(await this.createDirectTask(name));
+      await this.command({ type: "send", agentId: id, text: fromOrchestrator(text) });
+      return JSON.stringify({ sessionId: id, message: "Session started. It appears in the user's session list." });
+    }
+    if (tool === messageSessionTool.name) {
+      const session = this.coordinatedSession(args?.sessionId);
+      const busy = Boolean(session.run);
+      await this.command({ type: "send", agentId: session.agent.id, text: fromOrchestrator(text) });
+      return JSON.stringify({ sessionId: session.agent.id, delivered: busy ? "queued until its current turn ends" : "sent" });
+    }
+    return undefined;
   }
 
   private instructions(session: AgentSession) {
@@ -1357,7 +1526,8 @@ export class WorkspaceRuntime {
       "Request the access you need through the normal approval flow, with a one-sentence reason. To write outside the workspace repositories, request a permission for the whole folder " +
       "you need rather than for each file or command: the user can allow a folder once for the rest of the task. " +
       "The user approves or declines each request in the workspace. Make these requests from this task rather than a subagent. " +
-      "Follow the repository instructions. Run the relevant checks for your changes and report the results and any blockers concisely.";
+      "Follow the repository instructions. Run the relevant checks for your changes and report the results and any blockers concisely." +
+      (session.agent.orchestrator ? orchestratorInstructions : "");
   }
 
   private selectModelSettings(): ModelSettings {
@@ -1384,7 +1554,7 @@ export class WorkspaceRuntime {
       ...this.threadPermissions(),
       config: workspaceThreadConfig,
       ephemeral: false,
-      dynamicTools: [decisionTool, resolveQuestionTool],
+      dynamicTools: this.taskTools(session),
       developerInstructions: this.instructions(session),
     });
     const { thread, modelProvider } = response;
@@ -1401,17 +1571,20 @@ export class WorkspaceRuntime {
 
   private directTaskTurnScope(session: AgentSession) {
     const writable = this.directTaskWriteRoots(session);
+    const hosts = session.agent.grantedHosts ?? [];
+    // Network access is its own grant, never a side effect of write access. Codex can only turn the whole network on
+    // or off, so any allowed host turns it on there; Claude reaches only the hosts the user allowed (`networkHosts`).
+    const networkAccess = hosts.length > 0;
     return {
       cwd: this.sessionCwd(session),
       runtimeWorkspaceRoots: this.workspaceFolders(),
       sandboxPolicy: writable.length
-        // A task that may write somewhere gets the network on, because Codex can only turn it fully on or off; Claude
-        // ignores this flag and allows only the writable repositories' Git remotes and package registries. Codex also
-        // writes the tool caches, which Claude adds to its own sandbox without making them folders its file tools may edit.
-        // A task with nothing to write yet stays read-only and offline.
+        // Codex also writes the tool caches, which Claude adds to its own sandbox without making them folders its file
+        // tools may edit. A task with nothing to write yet stays read-only.
         ? { type: "workspaceWrite", writableRoots: this.engine === "codex" ? [...new Set([...writable, ...toolCacheFolders()])] : writable,
-          networkAccess: true, excludeTmpdirEnvVar: false, excludeSlashTmp: false }
-        : { type: "readOnly", networkAccess: false },
+          networkAccess, excludeTmpdirEnvVar: false, excludeSlashTmp: false }
+        : { type: "readOnly", networkAccess },
+      ...(this.engine === "claude" ? { networkHosts: hosts.filter((host) => host !== "*") } : {}),
     };
   }
 
@@ -1469,9 +1642,13 @@ export class WorkspaceRuntime {
     };
   }
 
-  private pendingQuestionContext(session: AgentSession, answer: WorkspaceMessage) {
-    if (answer.answersProductQuestionId) return undefined;
-    const questions = session.agent.messages.slice(0, session.agent.messages.indexOf(answer))
+  /** Lists questions still open before the user's message, so the agent can resolve those it answers. A steering message is not stored yet, so every earlier message counts. */
+  private pendingQuestionContext(session: AgentSession, answer?: WorkspaceMessage) {
+    // A message from the orchestrator never answers the user's questions, so it does not offer them to the agent.
+    if (answer?.answersProductQuestionId || answer?.text.startsWith(fromOrchestrator(""))) return undefined;
+    const messages = session.agent.messages;
+    const position = answer ? messages.indexOf(answer) : -1;
+    const questions = (position < 0 ? messages : messages.slice(0, position))
       .filter((entry) => entry.productQuestion?.status === "pending");
     if (!questions.length) return undefined;
     // Existing Codex threads retain their original tool definitions.
@@ -1487,6 +1664,12 @@ export class WorkspaceRuntime {
         }),
       },
     };
+  }
+
+  /** A message sent while the agent works carries the open questions too; otherwise an answer typed mid-turn leaves its question pending. */
+  private steerContext(session: AgentSession, answer?: WorkspaceMessage) {
+    const additionalContext = this.pendingQuestionContext(session, answer);
+    return additionalContext ? { additionalContext } : {};
   }
 
   /** The agent links the user's reply to a question it raised, including a reply sent while the turn ran. */
@@ -1628,6 +1811,7 @@ export class WorkspaceRuntime {
         threadId: session.threadId,
         expectedTurnId,
         input: steerInput,
+        ...this.steerContext(session),
         });
       } catch (error) {
         if (errorText(error) === "Timed out calling turn/steer") {
@@ -1655,6 +1839,7 @@ export class WorkspaceRuntime {
     }
     delete session.run;
     delete session.agent.awaitingSubagents;
+    delete session.agent.awaitingCommands;
     delete session.agent.reconnecting;
     if (session.agent.canCancel !== undefined) session.agent.canCancel = false;
     this.settleStream(session, completed ? undefined : cancelled ? "cancelled" : "failed");
@@ -1769,7 +1954,7 @@ export class WorkspaceRuntime {
       const id = `native:${threadId}`;
       if (this.sessions.has(id)) return;
       child = this.createAgent(id, name || `${this.engineName} subagent`, "worker", parent.agent.id);
-      Object.assign(child.agent, { nativeChild: true, projectId: parent.agent.projectId, status: "working", color: randomAgentColor() });
+      Object.assign(child.agent, { nativeChild: true, projectId: parent.agent.projectId, status: "working" });
       child.threadId = threadId;
       this.threadSessions.set(threadId, child);
       this.trackUsage((usage) => usage.registerThread(threadId, true, id));
@@ -1782,16 +1967,13 @@ export class WorkspaceRuntime {
     return child;
   }
 
-  private recordNativeActivity(parent: AgentSession, item: NonNullable<Event["params"]["item"]>, completed: boolean) {
+  private recordNativeActivity(parent: AgentSession, item: NonNullable<Event["params"]["item"]>) {
     if (!item.agentThreadId || !["started", "interacted", "interrupted", "completed"].includes(item.kind ?? "")) return;
     const child = this.registerNativeChild(parent, item.agentThreadId, item.agentNickname, item.model, item.agentRole);
     if (!child) return;
     if (item.agentPath && child.agent.name === `${this.engineName} subagent`) child.agent.name = item.agentPath;
     if (item.kind === "interrupted") child.agent.status = "idle";
     else if (item.kind === "completed" && child.agent.status !== "error") child.agent.status = "done";
-    if (completed && (item.kind === "completed" || item.kind === "interrupted")) {
-      this.signal(child.agent.id, parent.agent.id);
-    }
     this.publish();
   }
 
@@ -1883,6 +2065,15 @@ export class WorkspaceRuntime {
       }
       return;
     }
+    if (method === "thread/notice") {
+      // The engine reports something the user must see that is not the agent's own reply, such as a stopped background command.
+      const { kind, message: text } = params as typeof params & { kind?: string; message?: string };
+      if (session && !session.agent.archivedAt && typeof text === "string" && text.trim()) {
+        session.agent.messages.push(message("system", text, kind === "error" || kind === "notice" ? kind : "warning"));
+        this.publish();
+      }
+      return;
+    }
     const startedThread = method === "thread/started" ? params.thread : undefined;
     if (startedThread?.parentThreadId) {
       const parent = this.threadSessions.get(startedThread.parentThreadId);
@@ -1893,7 +2084,7 @@ export class WorkspaceRuntime {
     }
     if (session && !session.agent.archivedAt && (session.agent.directTask || session.agent.nativeChild) &&
         (method === "item/started" || method === "item/completed") && params.item?.type === "subAgentActivity") {
-      this.recordNativeActivity(session, params.item, method === "item/completed");
+      this.recordNativeActivity(session, params.item);
       return;
     }
     if (session?.agent.nativeChild) {
@@ -1926,12 +2117,16 @@ export class WorkspaceRuntime {
     }
     if (!session?.run) return;
     if (method === "turn/waiting") {
-      const { turnId, subagents } = params as typeof params & { subagents?: number };
+      const { turnId, subagents, commands } = params as typeof params & { subagents?: number; commands?: number };
       if (!session.run.turn || turnId !== session.run.turn.id) return;
       const count = typeof subagents === "number" && subagents > 0 ? subagents : undefined;
+      const commandCount = typeof commands === "number" && commands > 0 ? commands : undefined;
       session.run.awaitingSubagents = count;
+      session.run.awaitingCommands = commandCount;
       if (count) session.agent.awaitingSubagents = count;
       else delete session.agent.awaitingSubagents;
+      if (commandCount) session.agent.awaitingCommands = commandCount;
+      else delete session.agent.awaitingCommands;
       this.publish(false);
       return;
     }
@@ -2027,7 +2222,7 @@ export class WorkspaceRuntime {
       const extra = permissionPaths(params.additionalPermissions);
       if (!extra.complete) return undefined;
       const network = networkHost(params.networkApprovalContext) ??
-        (extra.network ? "Network access" : undefined);
+        (extra.network ? networkAccessLabel : undefined);
       return { responses, view: {
         kind: "command", ...described, command, cwd, reason, ...extra.paths, ...(network ? { network } : {}),
         ...(decline.stopsTurn ? { declineStopsTurn: true } : {}),
@@ -2059,7 +2254,7 @@ export class WorkspaceRuntime {
           approveForSession: { permissions: granted, scope: "session" },
           decline: { permissions: {}, scope: "turn" },
         },
-        view: { kind: "permissions", cwd, reason, ...extra.paths, ...(extra.network ? { network: "Network access" } : {}) },
+        view: { kind: "permissions", cwd, reason, ...extra.paths, ...(extra.network ? { network: networkAccessLabel } : {}) },
       };
     }
     return undefined;
@@ -2158,6 +2353,10 @@ export class WorkspaceRuntime {
       }
     }
     const previousBases = session.agent.checkoutBases;
+    // Allowing a network request for the task lets later turns reach that host without asking again.
+    const previousHosts = session.agent.grantedHosts;
+    const host = decision === "approveForSession" && approval.network ? (approval.network === networkAccessLabel ? "*" : approval.network) : undefined;
+    if (host && !previousHosts?.includes(host)) session.agent.grantedHosts = [...(previousHosts ?? []), host];
     // Allowing a request for the task also lets later turns write its folders without asking again.
     const previousGrants = session.agent.grantedPaths;
     const previousRepositories = task.projectIds;
@@ -2175,6 +2374,7 @@ export class WorkspaceRuntime {
     approval.status = "unconfirmed";
     const saved = this.persist();
     if (!saved) {
+      session.agent.grantedHosts = previousHosts;
       session.agent.grantedPaths = previousGrants;
       task.projectIds = previousRepositories;
       session.agent.checkoutBases = previousBases;
@@ -2219,6 +2419,8 @@ export class WorkspaceRuntime {
       ...(view.files ?? []).map((file) => ({ path: dirname(file), folder: !tooBroad(dirname(file)) })),
       // A request for network access is about a host, not the folder the command runs in.
       ...(view.kind === "command" && view.cwd && !view.network ? [{ path: view.cwd, folder: false }] : []),
+      // An agent working from its task folder runs `cd /repo && …`: the repository it changes into is the one it works in.
+      ...(view.kind === "command" && !view.network ? commandFolders(view.command).map((path) => ({ path, folder: false })) : []),
     ];
     for (const { path, folder } of candidates) {
       if (!isAbsolute(path)) continue;
@@ -2415,6 +2617,12 @@ export class WorkspaceRuntime {
         this.publish(false);
         reply(true, JSON.stringify({ questionId: questionMessage.id,
           message: "End this turn so the user can answer the question." }));
+        return;
+      }
+      const result = session.agent.orchestrator && typeof params.tool === "string"
+        ? await this.orchestratorTool(params.tool, params.arguments) : undefined;
+      if (result !== undefined) {
+        reply(true, result);
         return;
       }
       reply(false, "Unknown workspace tool.");

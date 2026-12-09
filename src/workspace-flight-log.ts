@@ -1,6 +1,16 @@
-import type { InboxEvent } from "./workspace-inbox.tsx";
+/** A session's current state as the activity log records it: what needs the user, failed, or changed. */
+export type ActivityEvent = {
+  id: string;
+  agentName: string;
+  status: string;
+  tone: "working" | "attention" | "done" | "error" | "notice";
+  text: string;
+  agentId: string;
+  messageId?: string;
+  needsInput?: boolean;
+};
 
-type FlightLogEntry = { sequence: number; event: InboxEvent };
+type FlightLogEntry = { sequence: number; event: ActivityEvent };
 
 export type FlightLog = {
   entries: FlightLogEntry[];
@@ -42,7 +52,7 @@ export function readFlightLog(value: unknown): FlightLog {
   return { entries, latest, sequence, archivedAgentIds };
 }
 
-export function recordFlightLog(log: FlightLog, events: InboxEvent[], agents: { id: string; archivedAt?: number }[]): FlightLog {
+export function recordFlightLog(log: FlightLog, events: ActivityEvent[], agents: { id: string; archivedAt?: number }[]): FlightLog {
   let sequence = log.sequence;
   const archivedAgentIds = agents.filter(({ archivedAt }) => archivedAt).map(({ id }) => id);
   const activeIds = new Set(agents.filter(({ archivedAt }) => !archivedAt).map(({ id }) => id));
@@ -78,17 +88,10 @@ export function recordFlightLog(log: FlightLog, events: InboxEvent[], agents: { 
   return { entries: updatedEntries, latest, sequence, archivedAgentIds };
 }
 
-export function clearFlightLog(log: FlightLog, pendingQuestionIds: ReadonlySet<string>): FlightLog {
-  const retained = new Set<string>();
-  const entries = log.entries.filter(({ event }) => {
-    if (!pendingQuestionIds.has(event.id) || retained.has(event.id)) return false;
-    retained.add(event.id);
-    return true;
-  });
-  return { ...log, entries };
-}
-
-/** What the Inbox has not shown the user yet: an entry is seen once the Inbox was open or its task's chat was open. */
+/**
+ * What the user has not seen yet: an entry is seen once its task's chat was open, or, for entries saved by versions
+ * with an Inbox, once that Inbox was open (`readSequence`).
+ */
 export function unreadInbox(log: FlightLog, readSequence: number, acknowledged: Readonly<Record<string, number>>,
   rootOf: (agentId: string) => string | undefined) {
   const alertedRoots = new Set<string>();

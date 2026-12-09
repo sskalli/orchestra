@@ -1,82 +1,12 @@
+/* A new session looks like an empty chat: the header names it and the composer starts it. */
 .new-session[hidden] { display: none; }
-
-.new-session form {
-  display: grid;
-  gap: 16px;
-  overflow: auto;
-  padding: 18px;
-  font-size: 13px;
+.new-session-name {
+  min-width: 0; max-width: 100%; padding: 0; border: 0; border-bottom: 1px dashed transparent; background: none;
+  color: var(--text-primary); font: inherit; letter-spacing: inherit; text-transform: inherit;
 }
-
-.new-session-field { display: grid; gap: 6px; min-width: 0; }
-.new-session-field span, .new-session fieldset p { color: var(--sw-muted); }
-
-.new-session-field :is(textarea, input),
-.new-session fieldset {
-  min-width: 0;
-  border: 1px solid var(--sw-line);
-  border-radius: 8px;
-}
-
-.new-session-field :is(textarea, input) {
-  width: 100%;
-  background: var(--sw-inset);
-  color: inherit;
-  font: inherit;
-  padding: 10px;
-}
-
-.new-session textarea { resize: vertical; min-height: 7rem; }
-/* Files dragged over the first message. */
-.new-session-field[data-dropping] textarea { border-style: dashed; border-color: var(--sw-muted); }
-.new-session fieldset { margin: 0; padding: 8px 10px 10px; }
-.new-session fieldset label { display: flex; align-items: center; gap: 6px; overflow-wrap: anywhere; }
-.new-session fieldset p { margin: 0 0 8px; overflow-wrap: anywhere; }
-.new-session-error { color: #ff9393; margin: 0; }
-.new-session footer { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
-
-.new-session footer button {
-  min-height: 36px;
-  padding: 6px 12px;
-  border: 1px solid var(--sw-line);
-  border-radius: 8px;
-  background: var(--sw-surface);
-  cursor: pointer;
-}
-
-.new-session footer button[type="submit"] { background: var(--sw-control-hover); border-color: var(--panel-border); }
-.new-session button:disabled { opacity: .55; cursor: default; }
-
-.new-session-field :is(textarea, input)::placeholder { color: var(--text-muted); }
-
-.new-session-field :is(textarea, input):focus {
-  outline: none;
-  border-color: var(--text-muted);
-}
-
-.new-session input[type="checkbox"] {
-  appearance: none;
-  display: grid;
-  place-content: center;
-  flex: none;
-  width: 14px;
-  height: 14px;
-  margin: 0;
-  border: 1px solid var(--text-muted);
-  border-radius: 3px;
-  background: var(--panel-input-bg);
-  color: var(--control-highlight);
-}
-
-.new-session input[type="checkbox"]:focus { outline: none; border-color: var(--text-secondary); }
-
-.new-session input[type="checkbox"]:checked { background: var(--inbox-row-selected); }
-.new-session input[type="checkbox"]:checked::before {
-  content: "";
-  width: 6px;
-  height: 3px;
-  border: solid currentColor;
-  border-width: 0 0 1.5px 1.5px;
-  transform: translateY(-1px) rotate(-45deg);
-}
-.new-session input[type="checkbox"]:disabled { opacity: .55; }
+.new-session-name::placeholder { color: var(--text-primary); opacity: 1; }
+.new-session-name:hover:not(:disabled), .new-session-name:focus { border-bottom-color: var(--text-muted); outline: none; }
+.new-session-name:focus::placeholder { color: var(--text-muted); }
+.new-session-empty { padding: 20px 18px; color: var(--text-secondary); font-size: 12px; line-height: 1.55; }
+.new-session-empty p { margin: 0; max-width: 60ch; }
+.new-session-composer { flex: none; }

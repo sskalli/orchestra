@@ -1,6 +1,10 @@
+/* Working is light blue everywhere, with a soft glow around the orbiting dot. */
 .workspace-orbit-spinner {
   flex: none;
   align-self: center;
+  overflow: visible;
+  color: var(--status-working, #7fd4ff);
+  filter: drop-shadow(0 0 2px color-mix(in srgb, currentColor 70%, transparent));
 }
 
 .workspace-orbit-dot {

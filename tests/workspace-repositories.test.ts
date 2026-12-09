@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { resolveProjects } from "../src/workspace-projects.ts";
-import { commandPaths, discoverRepositories, instructionContext, instructionFiles, repositoryContaining } from "../src/workspace-repositories.ts";
+import { commandFolders, commandPaths, discoverRepositories, instructionContext, instructionFiles, repositoryContaining } from "../src/workspace-repositories.ts";
 import { homedir } from "node:os";
 import { WorkspaceRuntime } from "../src/workspace-runtime.ts";
 
@@ -48,6 +48,57 @@ test("repositories are found inside plain folders and named after the folder", a
   assert.equal(repositoryContaining(found, join(dev, "notes.txt")), undefined);
   // A folder that is itself a checkout is one repository with the folder's ID.
   assert.deepEqual((await discoverRepositories([{ id: "app", path: checkouts.app }])).map(({ id }) => id), ["app"]);
+});
+
+test("the topbar lists every repository found in a plain folder", async (t) => {
+  const { root, dev, checkouts } = folderOfCheckouts(t);
+  const empty = join(root, "empty");
+  mkdirSync(empty);
+  const runtime = new WorkspaceRuntime({ cwd: dev, projects: [{ id: "dev", path: dev }, { id: "empty", path: empty }] });
+  t.after(() => runtime.close());
+  await (runtime as any).refreshRepositories();
+  assert.deepEqual(runtime.snapshot().repositories, [
+    { id: "dev/app", path: checkouts.app }, { id: "dev/group/lib", path: checkouts.lib }, { id: "empty", path: empty },
+  ], "a folder holding no repository still shows");
+});
+
+test("the folders a command changes into are read from cd and git -C", () => {
+  assert.deepEqual(commandFolders("cd /home/u/dev/app && git status; cd $TMPDIR/x && ls"), ["/home/u/dev/app"]);
+  assert.deepEqual(commandFolders("git -C '/srv/lib' log -1 && pushd ~/dev/web"), ["/srv/lib", join(homedir(), "dev/web")]);
+  assert.deepEqual(commandFolders("cat /etc/hosts && /opt/tool/bin/tsc -p ."), [], "other absolute paths are not folders the command works in");
+  assert.deepEqual(commandFolders(undefined), []);
+});
+
+test("allowing a command that changes into a repository grants that repository", async (t) => {
+  const { root, dev, checkouts } = folderOfCheckouts(t);
+  const runtime = new WorkspaceRuntime({ cwd: dev, projects: [{ id: "dev", path: dev }] });
+  t.after(() => runtime.close());
+  const internal = runtime as any;
+  internal.setProvider("ready");
+  let sequence = 0;
+  const replies = new Map<string, unknown>();
+  internal.server = {
+    call: async (method: string) => {
+      if (method === "thread/start") return { thread: { id: `thread-${++sequence}` }, modelProvider: "openai" };
+      if (method === "turn/start") return { turn: { id: `turn-${++sequence}`, status: "inProgress" } };
+      throw new Error(`Unexpected fixture RPC ${method}`);
+    },
+    reply: (id: string, value: unknown) => replies.set(id, value),
+    close: async () => {},
+  };
+  const agentId = String(await runtime.command({ type: "createTask", name: "Review the app" }));
+  const task = internal.sessions.get(agentId);
+  await runtime.command({ type: "send", agentId, text: "Review the app." });
+  const cards = () => runtime.snapshot().agents.find(({ id }) => id === agentId)!.messages.filter(({ commandApproval }) => commandApproval);
+  // The command starts in the task's own folder, outside every repository, and changes into one.
+  const taskFolder = join(root, "task-folder");
+  mkdirSync(taskFolder);
+  await internal.onRequest({ id: "review", method: "item/commandExecution/requestApproval", params: {
+    threadId: task.threadId, turnId: task.run.turn.id, itemId: "review", command: `cd ${checkouts.app} && git fetch origin`,
+    cwd: taskFolder, availableDecisions: ["accept", "acceptForSession", "decline"] } });
+  assert.deepEqual(cards().at(-1)!.commandApproval?.grantRepositories, ["dev/app"]);
+  await runtime.command({ type: "resolveCommandApproval", agentId, requestId: cards().at(-1)!.id, decision: "approveForSession" });
+  assert.deepEqual(task.agent.directTask.projectIds, ["dev/app"]);
 });
 
 test("a task in a folder of checkouts is allowed one repository at a time", async (t) => {

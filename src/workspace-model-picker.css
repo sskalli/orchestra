@@ -123,8 +123,6 @@
 }
 
 /* In the New session dialog the picker is a field row. */
-.new-session-field .chat-model-picker .chat-model-picker-button { height: 32px; padding-inline: 10px 8px; border-radius: 8px; background: var(--sw-inset); font-size: inherit; }
-.new-session-field .chat-model-picker { justify-self: start; }
 
 /* Narrow chats keep the controls on one row: the pill truncates and the steer label hides (its switch keeps its aria-label). */
 @container chat-composer-actions (max-width: 250px) {

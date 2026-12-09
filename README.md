@@ -1,6 +1,6 @@
 # Orchestra
 
-Orchestra is a local workspace for running multiple Codex or Claude tasks across one or more Git repositories. Start a task from the map, follow its progress in the inbox, and open its conversation to plan, answer questions, or approve implementation.
+Orchestra is a local workspace for running multiple Codex or Claude tasks across one or more Git repositories. Start a task from the session list, follow its progress in the session list, and open its conversation to plan, answer questions, or approve implementation.
 
 ## Install
 
@@ -26,7 +26,7 @@ Without a path, Orchestra opens the Git repository in the current directory. Eac
 
 Codex starts on port 4317 and Claude on 4327, and each moves to the next free port, so you can keep both open in separate tabs. Each engine keeps its own saved tasks for the same repositories. `npm run orchestra -- claude ~/dev/app` works without `npm link`.
 
-Use **+** on the map to open a task. Choose repositories for code work or leave the selection empty for a general chat. A repo-backed task can read and plan before you click **Allow edits**. The same session then edits isolated worktrees, runs the agreed checks, and shows pinned revisions for review. You merge changes yourself.
+Use **+** in the Sessions panel to start a session, and write its first message. A session reads every workspace folder and asks once before it first writes to a repository. It then works in its own worktrees, runs the agreed checks, and shows its changes beside the chat. You merge changes yourself.
 
 Read [WORKSPACE.md](WORKSPACE.md) for configuration and recovery behavior.
 

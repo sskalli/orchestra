@@ -17,6 +17,10 @@ class FakeAppServer implements ProviderServer {
   revertError?: string;
   hold = false;
   held?: () => void;
+  steers: { expectedTurnId: unknown; text: string }[] = [];
+  steerError?: string;
+  /** Called before a steer is answered, so a test can end the turn meanwhile. */
+  beforeSteer?: () => Promise<void>;
   private turns = 0;
 
   async call<T>(method: string, params: Record<string, any>): Promise<T> {
@@ -47,6 +51,12 @@ class FakeAppServer implements ProviderServer {
         else complete();
       }, 5);
       return { turn } as T;
+    }
+    if (method === "turn/steer") {
+      await this.beforeSteer?.();
+      if (this.steerError) throw new Error(this.steerError);
+      this.steers.push({ expectedTurnId: params.expectedTurnId, text: params.input[0].text });
+      return {} as T;
     }
     throw new Error(`Unexpected ${method}`);
   }
@@ -160,4 +170,79 @@ test("a queued message can be edited or deleted until it is sent", async (t) => 
   assert.deepEqual(fake.inputs, ["Running", "Keep, edited"]);
   const sent = task().messages.find(({ text }) => text === "Keep, edited")!;
   await assert.rejects(runtime.command({ type: "deleteQueuedMessage", agentId, messageId: sent.id }), /already sent/);
+});
+
+async function queueBehindRunningTurn(t: TestContext, ...texts: string[]) {
+  const context = await setup(t);
+  const { fake, runtime, agentId, task } = context;
+  fake.hold = true;
+  await runtime.command({ type: "send", agentId, text: "Running" });
+  await waitFor(() => Boolean(task().canSteer && fake.held));
+  for (const text of texts) await runtime.command({ type: "send", agentId, text });
+  const queued = () => task().messages.filter(({ state }) => state === "queued");
+  const finishTurn = async () => {
+    fake.hold = false;
+    fake.held?.();
+    await context.settled();
+  };
+  return { ...context, queued, finishTurn };
+}
+
+test("a queued message can be steered into the running turn, ahead of the rest of the queue", async (t) => {
+  const { fake, runtime, agentId, task, queued, finishTurn } = await queueBehindRunningTurn(t, "First", "Second");
+  await runtime.command({ type: "steerQueuedMessage", agentId, messageId: queued()[1].id });
+
+  assert.deepEqual(fake.steers, [{ expectedTurnId: "turn-1", text: "Second" }]);
+  assert.deepEqual(queued().map(({ text }) => text), ["First"]);
+  assert.equal(task().queueDepth, 1);
+  assert.equal(task().messages.at(-1)?.text, "Second", "the steered message moves to where the agent received it");
+  await assert.rejects(runtime.command({ type: "steerQueuedMessage", agentId, messageId: task().messages.at(-1)!.id }), /already sent/);
+
+  await finishTurn();
+  assert.deepEqual(fake.inputs, ["Running", "First"], "the steered message never starts a turn of its own");
+});
+
+test("a rejected steer leaves the message queued in its place", async (t) => {
+  const { fake, runtime, agentId, queued, finishTurn } = await queueBehindRunningTurn(t, "First", "Second");
+  fake.steerError = "The turn cannot be steered right now";
+  await assert.rejects(runtime.command({ type: "steerQueuedMessage", agentId, messageId: queued()[0].id }),
+    /did not take the message, so it stays queued\. The turn cannot be steered right now/);
+  assert.deepEqual(queued().map(({ text }) => text), ["First", "Second"]);
+  await finishTurn();
+  assert.deepEqual(fake.inputs, ["Running", "First", "Second"]);
+});
+
+test("a message steered as the turn ends stays queued and starts the next turn", async (t) => {
+  const { fake, runtime, agentId, task, queued, settled } = await queueBehindRunningTurn(t, "Late");
+  fake.beforeSteer = async () => {
+    fake.hold = false;
+    fake.held?.();
+    await waitFor(() => !task().canSteer);
+    fake.steerError = "There is no active turn to steer.";
+  };
+  await assert.rejects(runtime.command({ type: "steerQueuedMessage", agentId, messageId: queued()[0].id }),
+    /The turn ended before the message reached it, so it stays queued/);
+  await settled();
+  assert.deepEqual(fake.inputs, ["Running", "Late"]);
+  assert.deepEqual(fake.steers, []);
+});
+
+test("a steer that times out counts as possibly delivered and is not resent", async (t) => {
+  const { fake, runtime, agentId, task, queued, finishTurn } = await queueBehindRunningTurn(t, "Maybe");
+  fake.steerError = "Timed out calling turn/steer";
+  await runtime.command({ type: "steerQueuedMessage", agentId, messageId: queued()[0].id });
+  assert.equal(task().queueDepth, 0);
+  const [steered, warning] = task().messages.slice(-2);
+  assert.equal(steered.text, "Maybe");
+  assert.equal(steered.state, undefined);
+  assert.match(warning.text, /did not acknowledge this steering message/);
+  await finishTurn();
+  assert.deepEqual(fake.inputs, ["Running"]);
+});
+
+test("a queued message cannot be steered while no turn runs", async (t) => {
+  const { runtime, agentId, task, send } = await setup(t);
+  await send("Done");
+  const message = task().messages[0];
+  await assert.rejects(runtime.command({ type: "steerQueuedMessage", agentId, messageId: message.id }), /already sent/);
 });

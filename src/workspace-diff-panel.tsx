@@ -14,7 +14,6 @@ const minWidth = 280;
 const defaultWidth = 380;
 /** Narrowest the chat is squeezed to so the panel fits beside it. */
 const minChatWidth = 340;
-const minMap = 120;
 
 function clamp(value: number, min: number, max: number) {
   return Math.max(min, Math.min(max, value));
@@ -49,28 +48,19 @@ export function DiffViewSwitch({ tab, onTab, focusRef }: {
   </div>;
 }
 
-type Space = { viewport: number; room: number; chat: number };
-
-/** The chat's own width from its CSS rule (65vw by default, or the size the user dragged it to). */
-function naturalChatWidth(body: HTMLElement) {
-  const vw = window.innerWidth / 100;
-  const stored = parseFloat(body.style.getPropertyValue("--right-size"));
-  return clamp(Number.isFinite(stored) ? stored : 65 * vw, Math.min(230, 25 * vw), Math.min(75 * vw, window.innerWidth - 28 - 240));
-}
+type Space = { viewport: number; room: number };
 
 /**
- * Open state, placement and width of the changes panel. On desktop widths the panel sits right of the
- * chat and pushes it left, narrowing the chat (to 340px at least) while open, also beside an open Inbox.
- * Only when even the minimum widths do not fit does it become a Changes tab over the chat dock; phones
- * get a full-screen version of those tabs.
+ * Open state, placement and width of the changes panel inside the conversation panel. When the panel is wide
+ * enough, the changes sit beside the chat and narrow it (to 340px at least); otherwise they become a Changes tab
+ * over the chat. Phones get a full-screen version of those tabs.
  */
-export function useDiffPanel(preferences: DiffPreferences, chatWindowRef: RefObject<HTMLElement | null>,
-  active: boolean, inboxOpen: boolean) {
+export function useDiffPanel(preferences: DiffPreferences, chatWindowRef: RefObject<HTMLElement | null>, active: boolean) {
   const [open, setOpen] = useState(false);
   const [tab, setTab] = useState<"changes" | "chat">("changes");
   const [width, setWidth] = useState(() => preferences.readDiffWidth() ?? defaultWidth);
   const widthRef = useRef(width);
-  const [space, setSpace] = useState<Space>({ viewport: window.innerWidth, room: Infinity, chat: 0 });
+  const [space, setSpace] = useState<Space>({ viewport: window.innerWidth, room: Infinity });
   const [resizing, setResizing] = useState(false);
   const drag = useRef<{ pointerId: number; start: number; width: number } | null>(null);
 
@@ -79,50 +69,32 @@ export function useDiffPanel(preferences: DiffPreferences, chatWindowRef: RefObj
   }, [active]);
 
   useLayoutEffect(() => {
-    const chat = chatWindowRef.current;
-    const body = chat?.parentElement;
-    if (!chat || !body) return;
+    const panel = chatWindowRef.current;
+    if (!panel) return;
     const measure = () => {
-      const style = getComputedStyle(body);
-      const inset = parseFloat(style.getPropertyValue("--window-inset")) || 0;
-      const gap = parseFloat(style.getPropertyValue("--panel-gap")) || 0;
-      // An open Inbox takes its own width and a gap out of the room for the chat and the panel.
-      const inbox = document.getElementById("workspace-inbox-window");
-      const inboxWidth = inboxOpen && inbox && !inbox.hidden ? inbox.getBoundingClientRect().width + gap : 0;
-      const next = { viewport: window.innerWidth,
-        room: body.getBoundingClientRect().width - 2 * inset - gap - Math.max(minMap, inboxWidth), chat: naturalChatWidth(body) };
-      setSpace((current) => current.viewport === next.viewport && current.room === next.room && current.chat === next.chat
-        ? current : next);
+      const next = { viewport: window.innerWidth, room: panel.getBoundingClientRect().width };
+      setSpace((current) => current.viewport === next.viewport && current.room === next.room ? current : next);
     };
     measure();
     const observer = new ResizeObserver(measure);
-    observer.observe(body);
-    observer.observe(chat);
-    const inbox = document.getElementById("workspace-inbox-window");
-    if (inbox) observer.observe(inbox);
-    // The chat's own resize handle changes this inline size.
-    const mutations = new MutationObserver(measure);
-    mutations.observe(body, { attributes: true, attributeFilter: ["style"] });
+    observer.observe(panel);
     window.addEventListener("resize", measure);
     return () => {
       observer.disconnect();
-      mutations.disconnect();
       window.removeEventListener("resize", measure);
     };
-  }, [chatWindowRef, inboxOpen]);
+  }, [chatWindowRef]);
 
-  const fits = space.room >= Math.min(space.chat, minChatWidth) + minWidth;
+  const fits = space.room >= minChatWidth + minWidth;
   const layout: DiffLayout = space.viewport <= 650 ? "overlay" : !fits ? "tabs" : "floating";
-  // When the window or the Inbox takes away the room beside the chat, keep the chat in front instead of
-  // covering it (and the composer focus) with the Changes tab.
+  // When the panel loses the room beside the chat, keep the chat in front instead of covering it with the Changes tab.
   const [previousLayout, setPreviousLayout] = useState(layout);
   if (previousLayout !== layout) {
     setPreviousLayout(layout);
     if (previousLayout === "floating" && open) setTab("chat");
   }
-  const maxWidth = Math.max(minWidth, space.room - Math.min(space.chat, minChatWidth));
+  const maxWidth = Math.max(minWidth, space.room - minChatWidth);
   const shownWidth = clamp(width, minWidth, maxWidth);
-  const chatWidth = (panel: number) => Math.max(Math.min(space.chat, minChatWidth), Math.min(space.chat, space.room - panel));
 
   const commitWidth = useCallback((next: number) => {
     widthRef.current = next;
@@ -133,9 +105,7 @@ export function useDiffPanel(preferences: DiffPreferences, chatWindowRef: RefObj
   function resizeHandle() {
     if (layout !== "floating") return null;
     const preview = (element: HTMLElement, next: number) => {
-      const body = chatWindowRef.current?.parentElement;
-      body?.style.setProperty("--diff-size", `${next}px`);
-      body?.style.setProperty("--diff-chat-width", `${chatWidth(next)}px`);
+      chatWindowRef.current?.style.setProperty("--diff-size", `${next}px`);
       element.setAttribute("aria-valuenow", String(Math.round(next)));
     };
     return <div className="sw-diff-resize" role="separator" tabIndex={0} aria-label="Resize changes panel"
@@ -178,10 +148,7 @@ export function useDiffPanel(preferences: DiffPreferences, chatWindowRef: RefObj
   const isOpen = open && active;
   // In the tab layouts the panel can stay open behind the chat tab.
   const showing = isOpen && (layout === "floating" || tab === "changes");
-  const style = {
-    "--diff-size": `${shownWidth}px`,
-    ...(layout === "floating" && space.chat ? { "--diff-chat-width": `${chatWidth(shownWidth)}px` } : {}),
-  } as CSSProperties;
+  const style = { "--diff-size": `${shownWidth}px` } as CSSProperties;
   return {
     open: isOpen,
     /** The panel is visible rather than behind the chat tab. */

@@ -66,8 +66,10 @@ async function readCommand(request: IncomingMessage) {
   }
   const command = JSON.parse(Buffer.concat(chunks).toString("utf8"));
   if (command?.type === "createTask" && typeof command.name === "string") {
+    if (command.orchestrator !== undefined && typeof command.orchestrator !== "boolean") throw new Error("Invalid orchestrator option");
     return { type: "createTask" as const, name: command.name,
-      model: modelChoice(command.model, "model"), effort: modelChoice(command.effort, "reasoning effort") };
+      model: modelChoice(command.model, "model"), effort: modelChoice(command.effort, "reasoning effort"),
+      ...(command.orchestrator ? { orchestrator: true } : {}) };
   }
   if (typeof command?.agentId !== "string") throw new Error("Invalid agent");
   if (command.type === "setModel") {
@@ -92,8 +94,8 @@ async function readCommand(request: IncomingMessage) {
       typeof command.text === "string" && command.text.trim()) {
     return { type: "editMessage" as const, agentId: command.agentId, messageId: command.messageId, text: command.text };
   }
-  if (command.type === "deleteQueuedMessage" && typeof command.messageId === "string" && command.messageId) {
-    return { type: "deleteQueuedMessage" as const, agentId: command.agentId, messageId: command.messageId };
+  if ((command.type === "deleteQueuedMessage" || command.type === "steerQueuedMessage") && typeof command.messageId === "string" && command.messageId) {
+    return { type: command.type as "deleteQueuedMessage" | "steerQueuedMessage", agentId: command.agentId, messageId: command.messageId };
   }
   if (command.type === "answerProductQuestion" && typeof command.questionId === "string" && command.questionId &&
       typeof command.text === "string" && command.text.trim()) {
@@ -191,14 +193,12 @@ const server = createServer(async (request, response) => {
     response.writeHead(200, { "Content-Type": "text/event-stream" });
     const publish = (snapshot: ReturnType<typeof runtime.snapshot>) => response.write(`data: ${JSON.stringify(snapshot)}\n\n`);
     const unsubscribe = runtime.subscribe(publish);
-    const unsubscribeSignals = runtime.subscribeSignals((signal) => response.write(`event: agent-signal\ndata: ${JSON.stringify(signal)}\n\n`));
     publish(runtime.snapshot());
     // A named event, unlike an SSE comment, reaches the page, which reconnects when heartbeats stop.
     const heartbeat = setInterval(() => response.write("event: heartbeat\ndata: {}\n\n"), 15_000);
     response.on("close", () => {
       clearInterval(heartbeat);
       unsubscribe();
-      unsubscribeSignals();
     });
     return;
   }

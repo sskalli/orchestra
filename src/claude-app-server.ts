@@ -7,7 +7,7 @@ import { createSdkMcpServer, getSessionMessages, query as claudeQuery, tool } fr
 import type { CanUseTool, EffortLevel, HookCallback, ModelInfo, Options, PermissionResult, PermissionUpdate, Query, SDKMessage, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 import type { Event, Id, ProviderServer } from "./app-server.ts";
-import { allowedHosts, explainApproval, toolCacheFolders } from "./workspace-permissions.ts";
+import { excludedCommandPatterns, explainApproval, matchesExcludedCommand, toolCacheFolders } from "./workspace-permissions.ts";
 import { commandPaths } from "./workspace-repositories.ts";
 
 export const claudeProviderId = "claude-code";
@@ -66,12 +66,19 @@ type Run = {
   error?: string;
   streamItems: Map<string, { id: string; text: string; done: boolean }[]>;
   blockItems: Map<string, string>;
-  children: Map<string, { threadId: string; turn: JournalTurn }>;
+  children: Map<string, Child>;
+  /**
+   * Background shell, monitor and other non-agent tasks still running, by Claude Code's task ID, with the task ID of the
+   * subagent that started each one, or undefined for the parent. Closing the query would kill them, so they keep the turn open.
+   */
+  tasks: Map<string, string | undefined>;
+  /** What each background task runs, for the notice when it fails or is stopped. */
+  taskNames: Map<string, string>;
   requests: Set<Id>;
   finished: boolean;
   /** Claude ended its response while background subagents still run; the query stays open so they keep running. */
   waiting: boolean;
-  /** The turn may write somewhere, so sandboxed commands run without asking; a grant during the turn turns it on. */
+  /** The turn may write somewhere; a grant during the turn turns it on. */
   writeTurn: boolean;
   /** Folders the turn's file tools may write, including those the user allowed during the turn. */
   writable: string[];
@@ -82,7 +89,18 @@ type Run = {
   /** Background agents' descriptions, by Claude Code's agent ID. */
   agentNames: Map<string, string>;
   wakeTimer?: ReturnType<typeof setTimeout>;
+  /** Ends a turn the agent finished whose background commands still run, such as a dev server, after a time limit. */
+  limitTimer?: ReturnType<typeof setTimeout>;
+  /** The time limit ended the turn, so the notice says why its commands were stopped. */
+  limitReached?: boolean;
 };
+/**
+ * A subagent's child thread and its current turn. A subagent that ends its response while its own background tasks run
+ * stays in progress, with the status it ended with in `ended`, until they finish; Claude Code then resumes it.
+ */
+type Child = { threadId: string; turn: JournalTurn; taskId?: string; ended?: Exclude<TurnStatus, "inProgress">; summary?: string;
+  /** Completes a subagent Claude Code did not resume after its last background task finished. */
+  resumeTimer?: ReturnType<typeof setTimeout> };
 type QueryFunction = (params: { prompt: AsyncIterable<SDKUserMessage>; options?: Options }) => Query;
 
 class InputQueue implements AsyncIterable<SDKUserMessage> {
@@ -124,6 +142,19 @@ function zodShape(schema: JsonSchema) {
 }
 
 /** Keeps "allow for this task" grants in memory: no settings-file rules and no permission-mode changes. */
+const validHost = /^[a-z0-9.-]+$/i;
+
+/** The host a WebFetch reads, which "Allow for this task" lets later turns fetch from without asking. */
+function fetchHost(url: unknown) {
+  if (typeof url !== "string") return undefined;
+  try {
+    const { hostname } = new URL(url);
+    return validHost.test(hostname) ? hostname.toLowerCase() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function sessionGrants(suggestions: PermissionUpdate[] | undefined): PermissionUpdate[] {
   return (suggestions ?? []).filter((update) => update.type === "addRules" || update.type === "addDirectories")
     .map((update) => ({ ...update, destination: "session" as const }));
@@ -181,6 +212,11 @@ const backgroundSubagentInstructions = "\n\nIn Orchestra, background subagents k
 
 /** How long to wait for Claude Code to resume the parent after its last background subagent finishes. */
 const defaultWakeDelayMs = 20_000;
+/**
+ * How long a finished turn stays open for background commands alone. Ending the query stops them, so a server or
+ * watcher would otherwise keep the task working forever; commands that finish in time are read as before.
+ */
+const defaultBackgroundLimitMs = 10 * 60_000;
 const wakePrompt = "All of your background subagents have finished. Review their results and continue the task.";
 
 /**
@@ -209,15 +245,17 @@ export class ClaudeAppServer implements ProviderServer {
   private readonly journalPath?: string;
   private readonly query: QueryFunction;
   private readonly wakeDelayMs: number;
+  private readonly backgroundLimitMs: number;
   /** Folders every turn may read without asking, such as files dropped into the composer. */
   private readonly readableRoots: string[];
   private readonly sessionMessages: SessionMessages;
 
   constructor(journalPath?: string, query: QueryFunction = claudeQuery,
-    options: { wakeDelayMs?: number; readableRoots?: string[]; sessionMessages?: SessionMessages } = {}) {
+    options: { wakeDelayMs?: number; backgroundLimitMs?: number; readableRoots?: string[]; sessionMessages?: SessionMessages } = {}) {
     this.journalPath = journalPath;
     this.query = query;
     this.wakeDelayMs = options.wakeDelayMs ?? defaultWakeDelayMs;
+    this.backgroundLimitMs = options.backgroundLimitMs ?? defaultBackgroundLimitMs;
     this.readableRoots = (options.readableRoots ?? []).filter(isAbsolute).map(realOrResolved);
     this.sessionMessages = options.sessionMessages ??
       ((sessionId) => getSessionMessages(sessionId, { includeSystemMessages: true }));
@@ -487,6 +525,9 @@ export class ClaudeAppServer implements ProviderServer {
     // The repositories and other folders the user allowed the task to write, with the repositories' Git data.
     const writable: string[] = implementation && Array.isArray(params.sandboxPolicy?.writableRoots) ? params.sandboxPolicy.writableRoots : [];
     const cwd: string = params.cwd ?? config.cwd;
+    // Hosts the user allowed the task to reach; every other host asks, whether or not the task may write.
+    const hosts: string[] = Array.isArray(params.networkHosts)
+      ? params.networkHosts.filter((host: unknown): host is string => typeof host === "string" && validHost.test(host)) : [];
     const input = new InputQueue();
     const first = this.userMessage(this.promptText(params));
     input.push(first);
@@ -543,7 +584,8 @@ export class ClaudeAppServer implements ProviderServer {
       permissionMode: implementation ? "acceptEdits" : "default",
       canUseTool: this.permissionHandler(thread.id),
       mcpServers: { [toolServerName]: this.toolServer(thread.id, config.tools) },
-      allowedTools: config.tools.map(({ name }) => `mcp__${toolServerName}__${name}`),
+      allowedTools: [...config.tools.map(({ name }) => `mcp__${toolServerName}__${name}`),
+        ...hosts.map((host) => `WebFetch(domain:${host})`)],
       disallowedTools: ["AskUserQuestion"],
       includePartialMessages: true,
       // Load the user's Claude Code settings and CLAUDE.md, as the terminal does; the hook keeps planning turns from editing.
@@ -555,9 +597,11 @@ export class ClaudeAppServer implements ProviderServer {
         PostToolUseFailure: [{ matcher: "Bash", hooks: [commandFinished] }],
       },
       sandbox: {
-        enabled: true, failIfUnavailable: true, autoAllowBashIfSandboxed: implementation, allowUnsandboxedCommands: true,
-        // A task that may write reaches those repositories' Git remotes and the package registries, and writes tool caches such as ~/.npm.
-        ...(implementation ? { network: { allowedDomains: allowedHosts(writable) }, filesystem: { allowWrite: toolCacheFolders() } } : {}),
+        // Sandboxed commands run without asking from the first turn: the sandbox keeps their writes to the task's own
+        // folder, the folders it may write and the tool caches (such as ~/.npm), and their network to the allowed hosts.
+        enabled: true, failIfUnavailable: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: true,
+        network: { allowedDomains: hosts },
+        filesystem: { allowWrite: toolCacheFolders() },
       },
       ...(process.env.CLAUDE_BIN ? { pathToClaudeCodeExecutable: process.env.CLAUDE_BIN } : {}),
       abortController: abort,
@@ -568,7 +612,7 @@ export class ClaudeAppServer implements ProviderServer {
     const active: Run = run = {
       threadId: thread.id, turn, query: this.query({ prompt: input, options }), input, abort,
       unanswered: new Set([first.uuid!]), interrupted: false, streamItems: new Map(), blockItems: new Map(),
-      children: new Map(), requests: new Set(), finished: false, waiting: false,
+      children: new Map(), tasks: new Map(), taskNames: new Map(), requests: new Set(), finished: false, waiting: false,
       writeTurn: implementation, writable: [...writable], toolFolders: new Map(), toolCommands: new Map(), agentNames: new Map(),
     };
     this.runs.set(thread.id, active);
@@ -614,9 +658,12 @@ export class ClaudeAppServer implements ProviderServer {
           this.readableRoots.some((root) => insideRoot(root, realOrResolved(readPath)))) {
         return { behavior: "allow", updatedInput: input };
       }
-      // A task that may write keeps a command to its writable folders and allowed hosts through the sandbox, so a
-      // sandboxed command runs even when Claude Code cannot analyse it (variables, loops, inline scripts).
-      if (toolName === "Bash" && run.writeTurn && input.dangerouslyDisableSandbox !== true) return { behavior: "allow", updatedInput: input };
+      // The sandbox keeps a command to the task's folders and allowed hosts, so a sandboxed command runs without asking,
+      // even when Claude Code cannot analyse it (variables, loops, inline scripts). Leaving the sandbox still asks, both
+      // when the agent asks for it and when the user's settings exclude the command from the sandbox.
+      const excludedCommand = toolName === "Bash" &&
+        matchesExcludedCommand(input.command, excludedCommandPatterns(this.configs.get(threadId)?.cwd ?? process.cwd()));
+      if (toolName === "Bash" && input.dangerouslyDisableSandbox !== true && !excludedCommand) return { behavior: "allow", updatedInput: input };
       const editedPath = writeTools.has(toolName)
         ? (typeof input.file_path === "string" ? input.file_path : typeof input.notebook_path === "string" ? input.notebook_path : undefined) : undefined;
       // A folder the user allowed earlier in this turn, which the turn's settings did not include yet.
@@ -626,14 +673,16 @@ export class ClaudeAppServer implements ProviderServer {
       }
       const grants = sessionGrants(options.suggestions);
       // Orchestra can allow the folders of a write or the repository a command runs in for the rest of the task.
-      const decisions = ["accept", ...(grants.length || writeTools.has(toolName) || toolName === "Bash" ? ["acceptForSession"] : []), "decline"];
+      const site = toolName === "WebFetch" ? fetchHost(input.url) : undefined;
+      const decisions = ["accept", ...(grants.length || writeTools.has(toolName) || toolName === "Bash" || toolName === "SandboxNetworkAccess" || site
+        ? ["acceptForSession"] : []), "decline"];
       const itemId = randomUUID();
       const base = { threadId, turnId: run.turn.id, itemId, startedAtMs: Date.now() };
       // A background agent's request goes to the task's own approval card, naming the agent.
       const requestedBy = options.agentID ? run.agentNames.get(options.agentID) ?? "" : undefined;
       const { summary, reason, host } = explainApproval({ toolName, input, writeTurn: run.writeTurn,
         decisionReason: options.decisionReason, blockedPath: options.blockedPath, title: options.title,
-        description: options.description, requestedBy,
+        description: options.description, requestedBy, excludedCommand,
         runningCommand: toolName === "SandboxNetworkAccess" && run.toolCommands.size === 1 ? [...run.toolCommands.values()][0] : undefined });
       let method: string;
       let params: Event["params"];
@@ -652,7 +701,7 @@ export class ClaudeAppServer implements ProviderServer {
         // The folder the command runs in, which the agent may have changed to one of its worktrees.
         const cwd = run.toolFolders.get(options.toolUseID) ?? this.configs.get(threadId)?.cwd;
         params = { ...base, command, cwd, summary, reason, ...(requestedBy !== undefined ? { requestedBy: requestedBy || "Background agent" } : {}),
-          ...(host ? { networkApprovalContext: { host } } : {}), availableDecisions: decisions };
+          ...(host ?? site ? { networkApprovalContext: { host: host ?? site } } : {}), availableDecisions: decisions };
       }
       let response: { decision?: unknown; writableRoots?: unknown };
       try {
@@ -703,18 +752,59 @@ export class ClaudeAppServer implements ProviderServer {
     return [...run.children.values()].filter(({ turn }) => turn.status === "inProgress").length;
   }
 
-  /** Keeps the turn open while background subagents run, and tells Orchestra the parent is waiting for them. */
+  /** Subagents or background tasks that still run, so the turn must stay open. */
+  private stillRunning(run: Run) {
+    return this.runningChildren(run) + run.tasks.size;
+  }
+
+  private completeChild(run: Run, child: Child, status: Exclude<TurnStatus, "inProgress">, summary?: string) {
+    clearTimeout(child.resumeTimer);
+    delete child.resumeTimer;
+    child.turn.status = status;
+    delete child.ended;
+    delete child.summary;
+    if (summary && !child.turn.items.length) this.completeText(run, child.threadId, child.turn, randomUUID(), summary);
+    this.save();
+    this.emit("turn/completed", { threadId: child.threadId, turn: { id: child.turn.id, rootTurnId: child.turn.id, status } });
+  }
+
+  /** After a subagent or background task finishes, the waiting parent keeps waiting or is resumed. */
+  private settled(run: Run) {
+    if (!run.waiting) return;
+    if (this.stillRunning(run)) this.wait(run);
+    else this.scheduleWake(run);
+  }
+
+  /**
+   * Keeps the turn open while background subagents or commands run, and tells Orchestra what the parent waits for.
+   * Once only commands remain, the turn ends after a time limit unless the agent works again.
+   */
   private wait(run: Run) {
     run.waiting = true;
-    this.emit("turn/waiting", { threadId: run.threadId, turnId: run.turn.id, subagents: this.runningChildren(run) } as Event["params"]);
+    const subagents = this.runningChildren(run);
+    if (subagents || !run.tasks.size) {
+      clearTimeout(run.limitTimer);
+      run.limitTimer = undefined;
+    } else if (!run.limitTimer) {
+      run.limitTimer = setTimeout(() => {
+        run.limitTimer = undefined;
+        if (run.finished || !run.waiting || this.runningChildren(run) || !run.tasks.size) return;
+        run.limitReached = true;
+        this.finishTurn(run, "completed");
+      }, this.backgroundLimitMs);
+      run.limitTimer.unref?.();
+    }
+    this.emit("turn/waiting", { threadId: run.threadId, turnId: run.turn.id, subagents, commands: run.tasks.size } as Event["params"]);
   }
 
   private resume(run: Run) {
     if (run.wakeTimer) clearTimeout(run.wakeTimer);
     run.wakeTimer = undefined;
+    clearTimeout(run.limitTimer);
+    run.limitTimer = undefined;
     if (!run.waiting) return;
     run.waiting = false;
-    this.emit("turn/waiting", { threadId: run.threadId, turnId: run.turn.id, subagents: 0 } as Event["params"]);
+    this.emit("turn/waiting", { threadId: run.threadId, turnId: run.turn.id, subagents: 0, commands: 0 } as Event["params"]);
   }
 
   /** Claude Code normally resumes the parent when a background subagent finishes; if it stays idle, prompt it once. */
@@ -722,7 +812,7 @@ export class ClaudeAppServer implements ProviderServer {
     if (run.wakeTimer) clearTimeout(run.wakeTimer);
     run.wakeTimer = setTimeout(() => {
       run.wakeTimer = undefined;
-      if (run.finished || !run.waiting || this.runningChildren(run)) return;
+      if (run.finished || !run.waiting || this.stillRunning(run)) return;
       const wake = this.userMessage(wakePrompt);
       run.unanswered.add(wake.uuid!);
       this.resume(run);
@@ -736,7 +826,7 @@ export class ClaudeAppServer implements ProviderServer {
     if ((message.type === "stream_event" || message.type === "assistant") && !message.parent_tool_use_id) this.resume(run);
     if (message.type === "system" && message.subtype === "session_state_changed") {
       // Claude Code reports idle once every result is out and no background agent remains.
-      if (message.state === "idle" && run.waiting && !this.runningChildren(run) && !run.unanswered.size) this.finishTurn(run, "completed");
+      if (message.state === "idle" && run.waiting && !this.stillRunning(run) && !run.unanswered.size) this.finishTurn(run, "completed");
       return;
     }
     if (message.type === "system" && message.subtype === "init") {
@@ -752,30 +842,62 @@ export class ClaudeAppServer implements ProviderServer {
     if (message.type === "system" && message.subtype === "task_started" && message.tool_use_id &&
         (message.subagent_type || /agent/i.test(message.task_type ?? ""))) {
       if (message.task_id && message.description) run.agentNames.set(message.task_id, message.description);
-      if (run.children.has(message.tool_use_id)) return;
+      const existing = run.children.get(message.tool_use_id);
+      if (existing) {
+        if (message.task_id) existing.taskId = message.task_id;
+        // Claude Code resumes a subagent when a background task it started finishes, so it works again.
+        clearTimeout(existing.resumeTimer);
+        delete existing.resumeTimer;
+        delete existing.ended;
+        delete existing.summary;
+        if (existing.turn.status === "inProgress") return;
+        const thread = this.threads.get(existing.threadId);
+        existing.turn = { id: randomUUID(), status: "inProgress", items: [] };
+        if (thread) thread.turns = [...thread.turns.slice(-7), existing.turn];
+        this.save();
+        this.emit("turn/started", { threadId: existing.threadId, turn: { id: existing.turn.id, rootTurnId: existing.turn.id, status: "inProgress" } });
+        if (run.waiting) this.wait(run);
+        return;
+      }
       const child: JournalThread = { id: randomUUID(), started: true, parentThreadId: run.threadId, parentTurnId: run.turn.id,
         nickname: message.description, role: message.subagent_type, turns: [] };
       const turn: JournalTurn = { id: randomUUID(), status: "inProgress", items: [] };
       child.turns.push(turn);
       this.threads.set(child.id, child);
-      run.children.set(message.tool_use_id, { threadId: child.id, turn });
+      run.children.set(message.tool_use_id, { threadId: child.id, turn, taskId: message.task_id });
       this.save();
       this.emit("thread/started", { thread: { id: child.id, parentThreadId: run.threadId,
         agentNickname: message.description ?? null, agentRole: message.subagent_type ?? null } });
       this.emit("turn/started", { threadId: child.id, turn: { id: turn.id, rootTurnId: turn.id, status: "inProgress" } });
       return;
     }
+    // Background shell commands, monitors and other tasks that are not subagents, whether the parent or a subagent started them.
+    if (message.type === "system" && message.subtype === "task_started" && message.task_id && !message.ambient && !message.skip_transcript) {
+      run.tasks.set(message.task_id, message.parent_task_id);
+      if (message.description) run.taskNames.set(message.task_id, String(message.description));
+      return;
+    }
+    if (message.type === "system" && message.subtype === "task_updated" && run.tasks.has(message.task_id) &&
+        ["completed", "failed", "killed", "stopped"].includes(message.patch?.status)) {
+      this.taskEnded(run, message.task_id, message.patch.status, message.patch?.error);
+      return;
+    }
     if (message.type === "system" && message.subtype === "task_notification") {
+      if (run.tasks.has(message.task_id)) {
+        this.taskEnded(run, message.task_id, message.status, message.summary);
+        return;
+      }
       const child = this.childFor(run, message.tool_use_id);
       if (!child || child.turn.status !== "inProgress") return;
-      child.turn.status = message.status === "completed" ? "completed" : message.status === "stopped" ? "interrupted" : "failed";
-      if (message.summary && !child.turn.items.length) this.completeText(run, child.threadId, child.turn, randomUUID(), message.summary);
-      this.save();
-      this.emit("turn/completed", { threadId: child.threadId, turn: { id: child.turn.id, rootTurnId: child.turn.id, status: child.turn.status } });
-      if (run.waiting) {
-        if (this.runningChildren(run)) this.wait(run);
-        else this.scheduleWake(run);
+      const status = message.status === "completed" ? "completed" : message.status === "stopped" ? "interrupted" : "failed";
+      // A subagent whose own background tasks still run is not done: Claude Code resumes it when they finish.
+      if (child.taskId && [...run.tasks.values()].includes(child.taskId)) {
+        child.ended = status;
+        child.summary = message.summary;
+        return;
       }
+      this.completeChild(run, child, status, message.summary);
+      this.settled(run);
       return;
     }
     if (message.type === "stream_event" && !message.parent_tool_use_id) {
@@ -828,7 +950,7 @@ export class ClaudeAppServer implements ProviderServer {
       for (const id of answered) run.unanswered.delete(id);
       if (run.unanswered.size && !run.interrupted) return;
       if (run.interrupted) this.finishTurn(run, "interrupted", "The turn was interrupted.");
-      else if (message.subtype === "success" && !message.is_error && this.runningChildren(run)) this.wait(run);
+      else if (message.subtype === "success" && !message.is_error && this.stillRunning(run)) this.wait(run);
       else if (message.subtype === "success" && !message.is_error) this.finishTurn(run, "completed");
       else {
         const detail = (message.errors ?? []).join(" ") || (typeof message.result === "string" ? message.result : "") || run.error || "Claude could not complete the turn.";
@@ -837,16 +959,62 @@ export class ClaudeAppServer implements ProviderServer {
     }
   }
 
+  /**
+   * A background task finished. A subagent that already ended its response stays working once its last task ends,
+   * because Claude Code resumes it to read the output; if it is not resumed in time, it is shown as done.
+   */
+  private taskEnded(run: Run, taskId: string, status?: string, detail?: string) {
+    const owner = run.tasks.get(taskId);
+    run.tasks.delete(taskId);
+    const child = owner ? [...run.children.values()].find((entry) => entry.taskId === owner) : undefined;
+    // A failed or stopped background command is never silent: its chat says so, even if the agent reads it later.
+    if (status && status !== "completed") {
+      const name = run.taskNames.get(taskId);
+      const what = name ? `The background command "${name}"` : "A background command";
+      const text = status === "failed" ? `${what} failed.` : `${what} was stopped before it finished.`;
+      const reason = typeof detail === "string" && detail.trim() ? ` ${detail.trim()}` : "";
+      this.notice(child?.threadId ?? run.threadId, "warning", text + reason);
+    }
+    run.taskNames.delete(taskId);
+    if (child?.ended && child.turn.status === "inProgress" && !child.resumeTimer && ![...run.tasks.values()].includes(owner)) {
+      child.resumeTimer = setTimeout(() => {
+        if (run.finished || !child.ended || child.turn.status !== "inProgress") return;
+        this.completeChild(run, child, child.ended, child.summary);
+        this.settled(run);
+      }, this.wakeDelayMs);
+      child.resumeTimer.unref?.();
+    }
+    this.settled(run);
+  }
+
+  /** A message for the user in a task's or subagent's chat, outside the agent's own replies. */
+  private notice(threadId: string, kind: "warning" | "error" | "notice", message: string) {
+    this.emit("thread/notice", { threadId, kind, message } as Event["params"]);
+  }
+
   private finishTurn(run: Run, status: Exclude<TurnStatus, "inProgress">, error?: string) {
     if (run.finished) return;
     run.finished = true;
+    // Ending the query stops every background command still running; the user must know their results are lost.
+    if (run.tasks.size) {
+      const names = [...run.tasks.keys()].map((id) => run.taskNames.get(id)).filter((name): name is string => Boolean(name));
+      const count = run.tasks.size;
+      const list = names.length ? `: ${names.map((name) => `"${name}"`).join(", ")}` : "";
+      const minutes = Math.round(this.backgroundLimitMs / 60_000);
+      this.notice(run.threadId, status === "interrupted" ? "notice" : "warning", run.limitReached
+        ? `${count === 1 ? "A background command was" : `${count} background commands were`} still running ${minutes} minute${minutes === 1 ? "" : "s"} after the agent's last reply, so the turn ended and ${count === 1 ? "it was" : "they were"} stopped${list}.`
+        : `${count === 1 ? "A background command was" : `${count} background commands were`} still running when the turn ended and ${count === 1 ? "was" : "were"} stopped${list}. Their results were not read.`);
+      run.tasks.clear();
+    }
     if (run.wakeTimer) clearTimeout(run.wakeTimer);
+    clearTimeout(run.limitTimer);
     run.input.close();
     this.runs.delete(run.threadId);
     this.toolDefinitions.delete(run.threadId);
     run.turn.status = status;
     if (error && status !== "completed") run.turn.error = { message: error };
     for (const child of run.children.values()) {
+      clearTimeout(child.resumeTimer);
       if (child.turn.status !== "inProgress") continue;
       child.turn.status = "interrupted";
       this.emit("turn/completed", { threadId: child.threadId, turn: { id: child.turn.id, rootTurnId: child.turn.id, status: "interrupted" } });

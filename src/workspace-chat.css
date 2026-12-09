@@ -95,7 +95,7 @@
   overflow-wrap: anywhere;
 }
 
-.chat-agent-status[data-status="working"] { color: #c7cbd1; }
+.chat-agent-status[data-status="working"] { color: var(--status-working, #7fd4ff); }
 .chat-agent-status[data-status="attention"] { color: #efcd43; }
 .chat-agent-status[data-status="done"] { color: #8be384; }
 .chat-agent-status[data-status="error"] { color: #ff7773; }
@@ -546,12 +546,6 @@
 .chat-markdown > :last-child { margin-bottom: 0; }
 
 .chat-message--assistant { color: var(--text-primary); }
-/* The agent message under the pointer stands out from its neighbours. */
-.chat-message--assistant > .chat-message-content { transition: background-color .12s ease, border-color .12s ease; }
-.chat-message--assistant:is(:hover, :focus-within) > .chat-message-content {
-  border-inline-start-color: var(--panel-border);
-  background: var(--inbox-row-hover);
-}
 .chat-message--system { color: var(--text-primary); }
 .chat-message--system:is(.chat-message--error, .chat-message--action, .chat-message--warning, .chat-message--notice, .chat-message--success, .chat-message--git) > .chat-message-content {
   padding-block: 8px;

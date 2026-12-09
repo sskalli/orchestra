@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { UnknownCommandOutcome } from "./workspace-commands.ts";
 import { messageLengthProblem } from "./workspace-chat-recovery.ts";
-import { applyTextEdit, useComposerAssist } from "./workspace-composer.tsx";
-import { continueList } from "./workspace-composer-text.ts";
+import { LuArrowUp } from "react-icons/lu";
+import { useComposerAssist } from "./workspace-composer.tsx";
 import { AttachmentPills, useFileDrop, withAttachments } from "./workspace-file-drop.tsx";
 import { ModelPicker } from "./workspace-model-picker.tsx";
 import type { ModelChange } from "./workspace-model-picker.tsx";
@@ -17,8 +17,6 @@ type NewSessionComposerProps = {
   onSend: (agentId: string, text: string) => Promise<void>;
   onStarted: (agentId: string) => void;
 };
-
-const startShortcut = `${/Mac|iPhone|iPad/.test(globalThis.navigator?.platform ?? "") ? "⌘" : "Ctrl"}+Enter`;
 
 export function NewSessionComposer({ open, blocked, onCancel, onCreate, onSend, onStarted }: NewSessionComposerProps) {
   const prompt = useRef<HTMLTextAreaElement>(null);
@@ -78,7 +76,7 @@ export function NewSessionComposer({ open, blocked, onCancel, onCreate, onSend, 
     } catch (error) {
       if (error instanceof UnknownCommandOutcome) {
         setUnknownOutcome(true);
-        setError("Orchestra could not confirm what happened. Check the map for the session and its chat for your message before sending again.");
+        setError("Orchestra could not confirm what happened. Check the session list for the session and its chat for your message before sending again.");
       } else {
         setError(error instanceof Error ? error.message : "The first message could not be sent.");
       }
@@ -87,58 +85,59 @@ export function NewSessionComposer({ open, blocked, onCancel, onCreate, onSend, 
     }
   }
 
-  return <section className="workspace-chat new-session" hidden={!open} aria-labelledby="new-session-heading" onKeyDown={(event) => {
-    if (event.key === "Escape") {
+  // The same view as an open session's chat, empty: its header names the session, and the composer starts it.
+  return <section className="workspace-chat new-session" hidden={!open} aria-label="New session chat" onKeyDown={(event) => {
+    if (event.key === "Escape" && !event.defaultPrevented) {
       event.stopPropagation();
       cancel();
     }
   }}>
     <header className="chat-header">
-      <div className="chat-header-copy"><h2 id="new-session-heading">New session</h2></div>
-      <button type="button" className="chat-icon-button" aria-label="Close new session" onClick={cancel} disabled={pending}>×</button>
+      <div className="chat-header-copy">
+        <h2 className="chat-agent-title">
+          <input className="new-session-name" value={name} placeholder="New session" maxLength={60} size={Math.max(12, name.length + 1)}
+            aria-label="Session name (optional; uses the first line of your message)" title="Name this session (optional)"
+            onChange={(event) => setName(event.target.value)} disabled={pending || Boolean(createdId)}
+            onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); prompt.current?.focus(); } }} />
+          <span className="chat-agent-divider" aria-hidden="true">|</span>
+          <span className="chat-agent-status" data-status="idle">idle</span>
+        </h2>
+      </div>
+      <button type="button" className="chat-icon-button" aria-label="Close new session" title="Close new session" onClick={cancel} disabled={pending}>×</button>
     </header>
-    <form onSubmit={(event) => { event.preventDefault(); void submit(); }}>
-      <div className="new-session-field" {...drop.dropProps}>
-      <label className="new-session-field">First message
-        <textarea ref={prompt} rows={6} placeholder="What would you like to work on?" enterKeyHint="enter" {...assist.inputProps}
-          value={text} onChange={(event) => setText(event.target.value)} disabled={pending} required={!drop.files.length}
-          onBlur={assist.onBlur} onKeyDown={(event) => {
-            if (assist.handleKey(event) || event.key !== "Enter") return;
-            // Enter adds a line (continuing a list item); Ctrl or Cmd+Enter starts the session.
-            if (event.ctrlKey || event.metaKey) {
-              event.preventDefault();
-              void submit();
-              return;
-            }
-            if (event.shiftKey || event.altKey) return;
-            const { value, selectionStart, selectionEnd } = event.currentTarget;
-            const edit = continueList(value, selectionStart, selectionEnd);
-            if (!edit) return;
-            event.preventDefault();
-            applyTextEdit(event.currentTarget, edit);
-          }} />
-      </label>
-      <AttachmentPills files={drop.files} uploading={drop.uploading} onRemove={drop.remove} disabled={pending || Boolean(createdId)} />
+    <div className="chat-transcript-wrap">
+      <div className="new-session-empty">
+        <p>Write the first message to start a session. It can read every workspace folder and asks before writing.</p>
       </div>
-      {assist.menu}
-      <label className="new-session-field">Session name <span>(optional)</span>
-        <input value={name} placeholder="Uses the first line of your message" maxLength={60}
-          onChange={(event) => setName(event.target.value)} disabled={pending || Boolean(createdId)} />
-      </label>
-      <div className="new-session-field" role="group" aria-label="Model">Model
-        <ModelPicker placement="below" newTask disabled={pending || Boolean(createdId)}
-          settings={chooseModelSettings({ source: "provider-default" }, modelChoice)}
-          onChange={(change) => setModelChoice((current) => ({ ...current, ...change }))} />
+    </div>
+    <form className="chat-composer new-session-composer" onSubmit={(event) => { event.preventDefault(); void submit(); }}>
+      {createdId && error && !unknownOutcome && <p className="chat-error">Your session is open. Send again to deliver the message to it.</p>}
+      {error && <p className="chat-error" role="alert">{error}</p>}
+      <div className="chat-composer-box" {...drop.dropProps}>
+        <div className="chat-composer-input">
+          <span className="chat-input-prompt" aria-hidden="true">&gt;</span>
+          <textarea ref={prompt} aria-label="First message" enterKeyHint="send" {...assist.inputProps}
+            placeholder="Ask a question or describe a change" rows={2} disabled={pending} value={text}
+            onChange={(event) => setText(event.target.value)} onBlur={assist.onBlur} onKeyDown={(event) => {
+              if (assist.handleKey(event)) return;
+              if (event.key === "Enter" && !event.shiftKey && !event.altKey && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                void submit();
+              }
+            }} />
+          {assist.menu}
+        </div>
+        <div className="chat-composer-actions">
+          <AttachmentPills files={drop.files} uploading={drop.uploading} onRemove={drop.remove} disabled={pending || Boolean(createdId)} />
+          <ModelPicker newTask disabled={pending || Boolean(createdId)}
+            settings={chooseModelSettings({ source: "provider-default" }, modelChoice)}
+            onChange={(change) => setModelChoice((current) => ({ ...current, ...change }))} />
+          <button className="chat-send-button" type="submit" disabled={blocked || pending || unknownOutcome || (!text.trim() && !drop.files.length)}
+            aria-label={pending ? "Starting the session" : createdId ? "Send again" : "Start session"} title={createdId ? "Send again" : "Start session"}>
+            <LuArrowUp strokeWidth={1.5} aria-hidden="true" />
+          </button>
+        </div>
       </div>
-      {createdId && error && !unknownOutcome && <p>Your session is open. Retry to send the message to that session.</p>}
-      {error && <p className="new-session-error" role="alert">{error}</p>}
-      <footer>
-        <button type="button" onClick={cancel} disabled={pending}>Cancel</button>
-        <button type="submit" disabled={blocked || pending || unknownOutcome || (!text.trim() && !drop.files.length)}
-          title={startShortcut}>
-          {pending ? "Sending…" : createdId ? "Retry message" : "Start session"}
-        </button>
-      </footer>
     </form>
   </section>;
 }

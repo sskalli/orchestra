@@ -1,0 +1,6 @@
+/* Orchestrator panel: the start state before its first message. */
+.sw-orchestrator-intro { padding: 20px 18px; color: var(--text-secondary); font-size: 12px; line-height: 1.55; }
+.sw-orchestrator-intro p { margin: 0 0 8px; }
+.sw-orchestrator-intro strong { color: var(--text-primary); font-weight: 500; }
+.sw-orchestrator-blocked { color: #e5bb68; }
+.sw-orchestrator-composer { flex: none; }

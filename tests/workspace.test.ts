@@ -57,7 +57,7 @@ test("browser drafts stay with their mode and Codex model provider", () => {
 
     const company = workspacePreferences(project, "codex", "company-gateway");
     assert.deepEqual(company.readView().drafts, {});
-    company.writeView({ leftOpen: true, selectedId: null, drafts: { task: "Company draft" } });
+    company.writeView({ selectedId: null, drafts: { task: "Company draft" } });
 
     const defaultProvider = workspacePreferences(project, "codex", "openai");
     assert.deepEqual(defaultProvider.readView().drafts, { task: "Default draft" });

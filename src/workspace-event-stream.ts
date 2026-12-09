@@ -25,7 +25,6 @@ type Environment = {
 
 type Handlers = {
   onSnapshot: (data: string) => void;
-  onSignal: (data: string) => void;
   onConnected: (connected: boolean) => void;
 };
 
@@ -52,10 +51,6 @@ export function watchEventStream(handlers: Handlers, environment: Environment) {
       handlers.onConnected(true);
     };
     next.addEventListener("heartbeat", seen);
-    next.addEventListener("agent-signal", ({ data }) => {
-      seen();
-      handlers.onSignal(data);
-    });
   };
   const reconnectIfStale = () => {
     if (!stream || stream.readyState === closedState || now() - lastEventAt > staleStreamMs) {

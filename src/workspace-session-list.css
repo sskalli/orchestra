@@ -1,0 +1,211 @@
+/* The center session list: dense rows that become table columns when the panel is wide. */
+.sw-session-list {
+  container: session-list / inline-size;
+  flex: 1; min-height: 0; display: flex; flex-direction: column; font-size: 12px;
+}
+.sw-session-toolbar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 8px 12px;
+  border-bottom: 1px solid var(--sw-line);
+}
+.sw-session-filters { display: flex; flex-wrap: wrap; gap: 4px; flex: 1 1 auto; min-width: 0; }
+.sw-session-filters button {
+  display: flex; align-items: center; gap: 6px; padding: 3px 8px; border: 1px solid var(--sw-line); border-radius: 12px;
+  background: none; color: var(--text-secondary); font-size: 11px; cursor: pointer; white-space: nowrap;
+}
+.sw-session-filters button > span { color: var(--text-muted); }
+.sw-session-filters button:hover { background: var(--sw-control-hover); color: var(--text-primary); }
+.sw-session-filters button[aria-pressed="true"] { border-color: var(--text-muted); background: var(--inbox-row-selected); color: var(--text-primary); }
+.sw-session-filters button[data-status="attention"]::before,
+.sw-session-filters button[data-status="working"]::before,
+.sw-session-filters button[data-status="error"]::before {
+  content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--status-attention);
+}
+.sw-session-filters button[data-status="working"]::before { background: var(--status-working); }
+.sw-session-filters button[data-status="error"]::before { background: var(--status-error); }
+.sw-session-search {
+  display: flex; align-items: center; gap: 6px; padding: 3px 8px; flex: 0 1 180px; min-width: 110px;
+  border: 1px solid var(--sw-line); border-radius: 6px; background: var(--panel-input-bg); color: var(--text-muted);
+}
+.sw-session-search:focus-within { border-color: var(--text-muted); }
+.sw-session-search input { flex: 1; min-width: 0; border: 0; background: none; color: var(--text-primary); font: inherit; font-size: 11px; outline: none; }
+.sw-session-sort { display: flex; align-items: center; gap: 6px; color: var(--text-muted); font-size: 11px; }
+.sw-session-sort select {
+  border: 1px solid var(--sw-line); border-radius: 6px; padding: 3px 4px; background: var(--panel-input-bg); color: var(--text-primary); font: inherit;
+}
+
+.sw-session-scroll { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.sw-session-rows { list-style: none; margin: 0; padding: 0; }
+
+.sw-session-row {
+  position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center;
+  border-bottom: 1px solid var(--sw-line);
+}
+.sw-session-row:hover { background: var(--inbox-row-hover); }
+.sw-session-row[data-selected] { background: var(--inbox-row-selected); }
+.sw-session-row[data-selected]::before {
+  content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 2px; background: #c7cbd1;
+}
+
+/* Stacked layout for compact widths: title, then activity. */
+.sw-session-main {
+  display: grid; min-width: 0; padding: 8px 8px 8px 12px; gap: 3px 8px; text-align: left;
+  grid-template-columns: 14px minmax(0, 1fr) auto;
+  grid-template-areas: "dot title last" ". activity activity";
+  border: 0; background: none; color: inherit; font: inherit; cursor: pointer;
+}
+/* The row owns the hover and selected backgrounds, so the "…" cell matches the rest of the line. */
+.sw-app .sw-session-row > button.sw-session-main:not(:disabled):hover { background: none; }
+.sw-session-main:focus-visible,.sw-session-card-main:focus-visible { outline: 1px solid var(--control-highlight); outline-offset: -2px; }
+/* The dot is the status: a small halo in the status colour, a little stronger when the session needs the user. */
+.sw-session-dot {
+  grid-area: dot; align-self: center; justify-self: center; position: relative; width: 8px; height: 8px; margin: 0 3px; border-radius: 50%;
+  background: var(--status-idle); box-shadow: 0 0 5px 1px #8a949d44;
+}
+.sw-session-dot[data-status="working"] { background: transparent; box-shadow: none; color: var(--status-working); width: 14px; height: 14px; margin: 0; }
+.sw-session-dot[data-status="working"] > svg { display: block; }
+.sw-session-dot[data-status="attention"] { background: var(--status-attention); box-shadow: 0 0 7px 2px #efcd4366; }
+.sw-session-dot[data-status="error"] { background: var(--status-error); box-shadow: 0 0 7px 2px #ff777366; }
+.sw-session-dot[data-status="done"] { background: var(--status-done); box-shadow: 0 0 6px 2px color-mix(in srgb, var(--status-done) 45%, transparent); }
+.sw-session-dot[data-status="notice"] { background: var(--status-notice); box-shadow: 0 0 6px 2px color-mix(in srgb, var(--status-notice) 45%, transparent); }
+.sw-session-title { grid-area: title; display: flex; align-items: baseline; gap: 8px; min-width: 0; line-height: 18px; }
+.sw-session-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-primary); font-weight: 500; }
+.sw-session-role { flex: none; padding: 0 5px; border-radius: 4px; background: #242a2f; color: var(--text-secondary); font-size: 10px; }
+.sw-session-activity { grid-area: activity; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); font-size: 11px; }
+.sw-session-activity[data-tone="attention"], .sw-session-card-activity[data-tone="attention"] { color: #d9c070; }
+.sw-session-activity[data-tone="error"], .sw-session-card-activity[data-tone="error"] { color: #e08c89; }
+.sw-session-tokens, .sw-session-started { display: none; }
+/* The selected session's subagents, on a line of their own below the activity. */
+.sw-session-subagents { grid-column: 1 / -1; min-width: 0; margin-top: -5px; padding: 0 8px 8px 34px; font-size: 11px; font-variant-numeric: tabular-nums; }
+.sw-session-card > .sw-session-subagents { margin-top: -6px; padding: 0 12px 10px; }
+.sw-session-subagents-toggle {
+  display: inline-flex; align-items: center; gap: 4px; padding: 2px 4px 2px 0; border: 0; border-radius: 4px;
+  background: none; color: var(--text-muted); font: inherit; cursor: pointer;
+}
+.sw-app .sw-session-subagents button.sw-session-subagents-toggle:not(:disabled):hover { background: none; color: var(--text-primary); }
+.sw-session-subagents-toggle > svg { width: 12px; height: 12px; flex: none; transition: transform .12s ease; }
+.sw-session-subagents-toggle[aria-expanded="true"] > svg { transform: rotate(90deg); }
+.sw-session-subagents-working { color: var(--status-working); }
+/* The open list of subagents: one line each, indented under the subagent that started it. */
+.sw-session-children { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1px; margin: 4px 0 0; padding: 0; list-style: none; }
+.sw-session-child {
+  display: flex; align-items: center; gap: 6px; box-sizing: border-box; width: 100%; min-width: 0;
+  padding: 3px 6px 3px calc(2px + var(--child-depth, 0) * 14px); border: 0; border-radius: 5px;
+  background: none; color: var(--text-secondary); font: inherit; text-align: left; cursor: pointer;
+}
+.sw-session-child-agent { display: flex; flex: 1 1 0; align-items: center; gap: 6px; min-width: 0; }
+.sw-session-child-tokens, .sw-session-child-started { display: none; }
+.sw-session-child .sw-session-dot { flex: none; margin: 0 3px; }
+.sw-session-child .sw-session-dot[data-status="working"] { margin: 0; }
+.sw-session-child-name { flex: 0 1 auto; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-primary); }
+.sw-session-child-activity { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sw-session-child-activity[data-tone="attention"] { color: #d9c070; }
+.sw-session-child-activity[data-tone="error"] { color: #e08c89; }
+.sw-session-child-last { flex: none; color: var(--text-muted); font-size: 10px; }
+.sw-app .sw-session-children button.sw-session-child:not(:disabled):hover { background: #ffffff0d; color: var(--text-secondary); }
+.sw-session-child[aria-current="true"] { background: #ffffff14; }
+.sw-session-child:focus-visible, .sw-session-subagents-toggle:focus-visible { outline: 1px solid var(--control-highlight); outline-offset: -1px; }
+.sw-session-last { grid-area: last; color: var(--text-muted); font-size: 10px; font-variant-numeric: tabular-nums; }
+.is-muted { color: var(--text-muted); }
+
+.sw-session-rename { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; }
+.sw-session-rename input {
+  flex: 1; min-width: 0; padding: 1px 5px; border: 1px solid var(--text-muted); border-radius: 4px;
+  background: var(--panel-input-bg); color: var(--text-primary); font: inherit; font-weight: 500;
+}
+.sw-session-rename input:focus { outline: none; border-color: var(--text-secondary); }
+.sw-session-rename input[aria-invalid] { border-color: var(--status-error); }
+.sw-session-rename [role="alert"] { color: #e08c89; font-size: 10px; white-space: nowrap; }
+
+.sw-session-actions { position: relative; display: flex; padding-right: 8px; opacity: 0; }
+/* In a row, the "…" button is centred on the 18px line of the status dot and name (8px below the row's top), even when the row shows its subagents. */
+.sw-session-row > .sw-session-actions { align-self: start; margin-top: 3px; }
+.sw-session-row:is(:hover, :focus-within, [data-selected]) .sw-session-actions,
+.sw-session-card:is(:hover, :focus-within, [data-selected]) .sw-session-actions,
+.sw-session-actions[data-open] { opacity: 1; }
+.sw-session-actions .interface-icon-button > svg { width: 14px; height: 14px; }
+/* Rows and cards already use the control hover colour, so the button needs a lighter one to show it is under the pointer. */
+.sw-app .sw-session-actions button.interface-icon-button:not(:disabled):hover,
+.sw-app .sw-session-actions button.interface-icon-button[aria-expanded="true"] { background: #ffffff1a; }
+.sw-session-menu {
+  position: absolute; top: calc(100% + 2px); right: 8px; z-index: 20; display: grid; min-width: 168px; padding: 4px;
+  border: 1px solid var(--panel-border); border-radius: 7px; background: var(--panel-header-bg); box-shadow: 0 8px 24px #0008;
+}
+.sw-session-menu button {
+  padding: 6px 10px; border: 0; border-radius: 5px; background: none; color: var(--text-primary);
+  font: inherit; font-size: 12px; text-align: left; cursor: pointer;
+}
+.sw-session-menu button:is(:hover, :focus-visible) { background: var(--sw-control-hover); outline: none; }
+.sw-session-menu button:disabled { color: var(--text-muted); cursor: default; background: none; }
+.sw-session-menu button.is-danger:not(:disabled) { color: #e08c89; }
+
+.sw-session-columns { display: none; }
+
+/* Wide panels get table columns with a header row. */
+@container session-list (min-width: 700px) {
+  /* Subagent lines use the table's tokens, started and active columns: the list ends where the session's columns end. */
+  .sw-session-row > .sw-session-subagents { grid-column: 1 / 2; padding-right: 2px; }
+  .sw-session-row .sw-session-child { display: grid; grid-template-columns: minmax(0, 1fr) 64px 56px 56px; column-gap: 8px; padding-right: 6px; }
+  .sw-session-row :is(.sw-session-child-tokens, .sw-session-child-started, .sw-session-child-last) {
+    display: block; color: var(--text-secondary); font-size: 11px; font-variant-numeric: tabular-nums; text-align: center;
+  }
+  .sw-session-row .sw-session-child-last { color: var(--text-muted); }
+  .sw-session-columns, .sw-session-main {
+    grid-template-columns: 14px minmax(0, 1fr) 64px 56px 56px;
+    grid-template-areas: "dot title tokens started last" ". activity tokens started last";
+  }
+  .sw-session-columns {
+    display: grid; gap: 0 8px; padding: 6px 42px 6px 12px; border-bottom: 1px solid var(--sw-line);
+    color: var(--text-muted); font-size: 10px; letter-spacing: .06em; text-transform: uppercase;
+  }
+  .sw-session-columns > span:first-child { grid-column: 1 / 3; }
+  .sw-session-columns > span:last-child { display: none; }
+  .sw-session-tokens, .sw-session-started { display: block; align-self: center; color: var(--text-secondary); font-size: 11px; font-variant-numeric: tabular-nums; }
+  .sw-session-tokens, .sw-session-started, .sw-session-main > .sw-session-last,
+  .sw-session-columns > span:nth-child(n + 2) { text-align: center; }
+  .sw-session-tokens { grid-area: tokens; }
+  .sw-session-started { grid-area: started; }
+  .sw-session-last { align-self: center; font-size: 11px; }
+  /* The columns are centred on the row, so the "…" button is too. */
+  .sw-session-row > .sw-session-actions { align-self: center; margin-top: 0; }
+}
+
+/* Cards: as many per line as the panel fits, each with its status dot, activity and usage. */
+.sw-session-cards {
+  list-style: none; margin: 0; padding: 12px; display: grid; gap: 10px;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); align-content: start;
+}
+.sw-session-card {
+  position: relative; display: flex; flex-direction: column; min-width: 0;
+  border: 1px solid var(--sw-line); border-radius: 8px; background: var(--panel-input-bg);
+}
+/* The card owns the hover background, so it covers the whole card when a selected neighbour makes the line taller. */
+.sw-session-card:hover { border-color: var(--text-muted); background: var(--sw-control-hover); }
+.sw-app .sw-session-card > button.sw-session-card-main:not(:disabled):hover { background: none; }
+.sw-session-card[data-selected] { border-color: #c7cbd1; background: var(--inbox-row-selected); }
+.sw-session-card-main {
+  display: grid; gap: 6px; min-width: 0; padding: 10px 12px; border: 0; border-radius: 8px;
+  background: none; color: inherit; font: inherit; text-align: left; cursor: pointer;
+}
+.sw-session-card-head { display: flex; align-items: center; gap: 6px; min-width: 0; padding-right: 28px; line-height: 18px; }
+.sw-session-card-head .sw-session-dot { flex: none; margin: 0 2px; }
+/* Centred on the card's 18px head line, 10px below the card's top. */
+.sw-session-card > .sw-session-actions { position: absolute; top: 5px; right: 0; padding-right: 6px; }
+.sw-session-card-activity {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+  min-height: 2.9em; color: var(--text-secondary); font-size: 11px; line-height: 1.45;
+}
+.sw-session-card-meta { display: flex; flex-wrap: wrap; gap: 4px 10px; color: var(--text-muted); font-size: 10px; font-variant-numeric: tabular-nums; }
+
+.sw-session-empty {
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px;
+  min-height: 60%; padding: 32px 20px; color: var(--text-secondary); text-align: center;
+}
+.sw-session-empty p { margin: 0; max-width: 40ch; line-height: 1.5; }
+.sw-session-empty strong { color: var(--text-primary); font-weight: 500; }
+.sw-session-empty[data-kind="blocked"] p { color: #e5bb68; }
+.sw-session-cta {
+  margin-top: 8px; padding: 6px 12px; border: 1px solid var(--panel-border); border-radius: 6px;
+  background: var(--panel-header-bg); color: var(--text-primary); font: inherit; font-size: 11px; cursor: pointer;
+}
+.sw-session-cta:hover { background: var(--sw-control-hover); }
+

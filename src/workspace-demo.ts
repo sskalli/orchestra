@@ -1,10 +1,21 @@
 import type { WorkspaceAgent } from "./workspace-runtime.ts";
 
 type DemoTask = Pick<WorkspaceAgent, "id" | "name" | "messages"> &
-  Partial<Pick<WorkspaceAgent, "parentId" | "nativeChild" | "directTask" | "duty" | "status">>;
+  Partial<Pick<WorkspaceAgent, "parentId" | "nativeChild" | "directTask" | "duty" | "status" | "orchestrator">>;
 
 export function demoTasks(projectId: string): DemoTask[] {
   const tasks: DemoTask[] = [
+    {
+      id: "demo-orchestrator",
+      name: "Orchestrator",
+      status: "idle",
+      orchestrator: true,
+      directTask: { projectIds: [] },
+      messages: [
+        { id: "demo-orchestrator-request", role: "user", text: "What needs my attention this morning?" },
+        { id: "demo-orchestrator-reply", role: "assistant", text: "**Release notes** is waiting on your answer about tone, and **Review CSV export** failed with a timeout. The search investigation is still running." },
+      ],
+    },
     {
       id: "demo-release",
       name: "Release notes",
@@ -12,7 +23,7 @@ export function demoTasks(projectId: string): DemoTask[] {
       directTask: { projectIds: [] },
       messages: [
         { id: "demo-release-request", role: "user", text: "Draft a release note for the workspace updates." },
-        { id: "demo-release-draft", role: "assistant", text: "The draft covers task sessions, native subagents, and the workspace inbox." },
+        { id: "demo-release-draft", role: "assistant", text: "The draft covers task sessions, native subagents, and the session list." },
         { id: "demo-release-question", role: "system", kind: "action", text: "Should the release note be terse or detailed?",
           productQuestion: { status: "pending" } },
       ],

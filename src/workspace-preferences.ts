@@ -1,22 +1,16 @@
 import { readFlightLog } from "./workspace-flight-log.ts";
 import type { FlightLog } from "./workspace-flight-log.ts";
 import type { ProjectFilter } from "./workspace-project-filter.ts";
+import { readLayout, readPanelWidths } from "./workspace-layout.ts";
+import type { PanelLayout, PanelWidths } from "./workspace-layout.ts";
+import { readSessionListView } from "./workspace-session-summary.ts";
+import type { SessionListView } from "./workspace-session-summary.ts";
 
-export type Camera = { x: number; y: number; scale: number };
-export type PanelSizes = { left?: number; right?: number; leftHeight?: number; mobileLeft?: number; mobileLeftWidth?: number };
 export type ComposerSizes = { agent?: number };
 
-export type NodePositions = Record<string, { x: number; y: number }>;
-
-type View = { leftOpen: boolean; selectedId: string | null; drafts: Record<string, string> };
-
-// Keeps valid positions, limited to known ids when given.
-export function nodePositions(value: unknown, knownIds?: ReadonlySet<string>): NodePositions {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
-  return Object.fromEntries(Object.entries(value).flatMap(([id, point]) =>
-    point && Number.isFinite(point.x) && Number.isFinite(point.y) && (!knownIds || knownIds.has(id))
-      ? [[id, { x: point.x, y: point.y }]] : []));
-}
+type View = { selectedId: string | null; drafts: Record<string, string> };
+/** How the center shows sessions. */
+export type CenterView = "list" | "cards";
 
 export function workspacePreferences(projectPath: string, mode: "demo" | "codex" | "claude", modelProvider = "openai") {
   const customProvider = mode === "codex" && modelProvider !== "openai";
@@ -51,7 +45,6 @@ export function workspacePreferences(projectPath: string, mode: "demo" | "codex"
       const value = read("view") as Partial<View> | null;
       const drafts = value?.drafts;
       return {
-        leftOpen: value?.leftOpen === true,
         selectedId: typeof value?.selectedId === "string" ? value.selectedId : null,
         drafts: drafts && typeof drafts === "object" && !Array.isArray(drafts)
           ? Object.fromEntries(Object.entries(drafts).filter(([, draft]) => typeof draft === "string"))
@@ -59,11 +52,11 @@ export function workspacePreferences(projectPath: string, mode: "demo" | "codex"
       };
     },
     writeView: (view: View) => write("view", view),
+    /** How far the Inbox of earlier versions was read; entries up to it stay seen. */
     readInboxReadSequence(): number {
       const value = read("inbox-read-sequence");
       return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
     },
-    writeInboxReadSequence: (sequence: number) => write("inbox-read-sequence", sequence),
     /** The Inbox sequence each task's chat was last open at, so its notifications count as seen. */
     readInboxAcknowledged(): Record<string, number> {
       const value = read("inbox-acknowledged");
@@ -88,36 +81,28 @@ export function workspacePreferences(projectPath: string, mode: "demo" | "codex"
       window.addEventListener("storage", onStorage);
       return () => window.removeEventListener("storage", onStorage);
     },
-    readPanels(): PanelSizes {
-      const value = read("panels") as PanelSizes | null;
-      const size = (entry: unknown) => typeof entry === "number" && Number.isFinite(entry) && entry > 0 ? entry : undefined;
-      return {
-        left: size(value?.left), right: size(value?.right),
-        leftHeight: size(value?.leftHeight), mobileLeft: size(value?.mobileLeft),
-        mobileLeftWidth: size(value?.mobileLeftWidth),
-      };
-    },
-    writePanels: (panels: PanelSizes) => write("panels", panels),
+    /** Which panel leads, whether it is focused, and which panels are folded to a rail. */
+    readLayout: () => readLayout(read("layout")),
+    writeLayout: (layout: PanelLayout) => { write("layout", layout); },
+    /** Widths the user dragged compact panels to. */
+    readPanelWidths: () => readPanelWidths(read("panel-widths")),
+    writePanelWidths: (widths: PanelWidths) => { write("panel-widths", widths); },
+    readSessionList: () => readSessionListView(read("session-list")),
+    writeSessionList: (view: SessionListView) => { write("session-list", view); },
+    readCenterView: (): CenterView => read("center-view") === "cards" ? "cards" : "list",
+    writeCenterView: (view: CenterView) => { write("center-view", view); },
     readComposers(): ComposerSizes {
       const value = read("composers") as ComposerSizes | null;
       const size = (entry: unknown) => typeof entry === "number" && Number.isFinite(entry) && entry > 0 ? entry : undefined;
       return { agent: size(value?.agent) };
     },
     writeComposers: (sizes: ComposerSizes) => write("composers", sizes),
-    readCamera(): Camera | undefined {
-      const value = read("camera") as Camera | null;
-      if (value && Number.isFinite(value.x) && Number.isFinite(value.y) &&
-          Number.isFinite(value.scale) && value.scale >= 0.3 && value.scale <= 2.5) return value;
-    },
-    writeCamera: (camera: Camera) => write("camera", camera),
-    readNodePositions: () => nodePositions(read("node-positions")),
-    writeNodePositions: (positions: NodePositions) => write("node-positions", positions),
     readDiffWidth(): number | undefined {
       const value = read("diff-width");
       return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
     },
     writeDiffWidth: (width: number) => { write("diff-width", width); },
-    /** The map's project filter; check it against the current projects with normalizeProjectFilter. */
+    /** The session list's project filter; check it against the current projects with normalizeProjectFilter. */
     readProjectFilter: () => read("project-filter"),
     writeProjectFilter: (filter: ProjectFilter) => { write("project-filter", filter); },
   };

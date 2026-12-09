@@ -1,25 +1,33 @@
-import { LuArchive, LuMessageSquare, LuMessageSquareDot, LuPlus, LuTriangleAlert } from "react-icons/lu";
+import { LuArchive, LuLayoutGrid, LuList, LuMessageSquare, LuMessagesSquare, LuPlus, LuTriangleAlert } from "react-icons/lu";
 import { agentAppearance } from "./workspace-agent-appearance.ts";
 import { documentIcon, documentTitle, effectiveAgentStatus, needsUserInput } from "./workspace-status.ts";
 import { useEffect, useMemo, useRef, useState } from "react";
+import type { KeyboardEvent, ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import { WorkspaceCanvas } from "./workspace-canvas.tsx";
 import { WorkspaceChat } from "./workspace-chat.tsx";
 import { restoredDraft } from "./workspace-chat-recovery.ts";
-import { WorkspaceInbox } from "./workspace-inbox.tsx";
-import type { InboxEvent } from "./workspace-inbox.tsx";
 import { watchEventStream } from "./workspace-event-stream.ts";
-import { clearFlightLog, latestUnseenAlert, recordFlightLog, unreadInbox } from "./workspace-flight-log.ts";
-import { nodePositions, workspacePreferences } from "./workspace-preferences.ts";
-import { useDockResizing } from "./use-dock-resizing.tsx";
+import { latestUnseenAlert, recordFlightLog, unreadInbox } from "./workspace-flight-log.ts";
+import type { ActivityEvent } from "./workspace-flight-log.ts";
+import { workspacePreferences } from "./workspace-preferences.ts";
+import type { CenterView } from "./workspace-preferences.ts";
 import { TaskLifecycleDialog } from "./workspace-task-dialogs.tsx";
 import { NewSessionComposer } from "./workspace-new-session.tsx";
 import { ModelPicker } from "./workspace-model-picker.tsx";
+import type { ModelChange } from "./workspace-model-picker.tsx";
 import { DiffPanel, DiffToggle, DiffViewSwitch, useDiffPanel } from "./workspace-diff-panel.tsx";
-import type { AgentSignal, WorkspaceRuntime } from "./workspace-runtime.ts";
+import type { WorkspaceRuntime } from "./workspace-runtime.ts";
 import { createTask, send } from "./workspace-commands.ts";
 import { filterAgentsByProject, isProjectChecked, normalizeProjectFilter, projectFilterLabel, toggleProject, workspaceFilter } from "./workspace-project-filter.ts";
 import type { ProjectFilter } from "./workspace-project-filter.ts";
+import { collapse, emphasize, panelColumn, panelIds, panelSizes } from "./workspace-layout.ts";
+import type { LayoutSpace, PanelId, PanelLayout } from "./workspace-layout.ts";
+import { usePanelResizing } from "./use-panel-resizing.tsx";
+import { PanelControls, PanelHeader, PanelTabs, panelShortcuts, WorkspacePanel } from "./workspace-panels.tsx";
+import { SessionList } from "./workspace-session-list.tsx";
+import { sessionRows } from "./workspace-session-summary.ts";
+import type { SessionListView } from "./workspace-session-summary.ts";
+import { OrchestratorStart } from "./workspace-orchestrator.tsx";
 import "./workspace.css";
 
 type DesktopAlert = NonNullable<ReturnType<typeof latestUnseenAlert>>;
@@ -126,27 +134,27 @@ function activityFor(agents: Agent[], id: string) {
   return agents.filter((agent) => !agent.archivedAt && ids.has(agent.id)).flatMap(attention);
 }
 
-const inboxStatus = {
+const activityStatus = {
   idle: ["Idle", "notice"], working: ["Working", "working"], attention: ["Needs attention", "attention"],
   done: ["Complete", "done"],
   error: ["Failed", "error"], notice: ["Update available", "notice"],
 } as const;
 
-function flightLogEvents(agents: Agent[]): InboxEvent[] {
+function flightLogEvents(agents: Agent[]): ActivityEvent[] {
   const activeAgents = agents.filter((agent) => !agent.archivedAt);
   const activeIds = new Set(activeAgents.map(({ id }) => id));
   return activeAgents.filter((agent) => !agent.parentId || !activeIds.has(agent.parentId)).flatMap((root) => {
     const agentName = root.name;
     const actions = activityFor(agents, root.id);
     if (actions.length) return actions.map(({ agent, messageId, text }) => {
-      const [status, tone] = inboxStatus[agent.status];
+      const [status, tone] = activityStatus[agent.status];
       const source = agent.messages.find(({ id }) => id === messageId);
       return { id: `${root.id}:${agent.id}:${messageId ?? "status"}`, agentName,
         status: tone === "error" ? status : "Needs attention", tone: tone === "error" ? tone : "attention",
         text: source?.text ?? text, agentId: agent.id, messageId,
         needsInput: source ? needsUserInput(source) : false };
     });
-    const [status, tone] = inboxStatus[root.status];
+    const [status, tone] = activityStatus[root.status];
     const message = root.messages.findLast((entry) => entry.role !== "user" && !entry.state && Boolean(entry.text.trim()));
     return [{ id: root.id, agentName, status, tone,
       text: message?.text ?? root.goal ?? "Open the conversation for details.",
@@ -167,27 +175,12 @@ function usePageVisible() {
 function Workspace() {
   const [snapshot, setSnapshot] = useState<Snapshot>();
   const [connected, setConnected] = useState(false);
-  const [signals, setSignals] = useState<AgentSignal[]>([]);
 
   useEffect(() => {
-    const timers = new Set<ReturnType<typeof setTimeout>>();
-    const stop = watchEventStream({
+    return watchEventStream({
       onSnapshot: (data) => setSnapshot(JSON.parse(data) as Snapshot),
       onConnected: setConnected,
-      onSignal: (data) => {
-        const signal = JSON.parse(data) as AgentSignal;
-        setSignals((current) => [...current.slice(-39), signal]);
-        const timer = setTimeout(() => {
-          timers.delete(timer);
-          setSignals((current) => current.filter((entry) => entry.id !== signal.id));
-        }, 350);
-        timers.add(timer);
-      },
     }, { open: () => new EventSource("/api/events"), network: window, page: document });
-    return () => {
-      stop();
-      for (const timer of timers) clearTimeout(timer);
-    };
   }, []);
 
   if (!snapshot) {
@@ -195,10 +188,37 @@ function Workspace() {
   }
 
   const mode = snapshot.provider.state === "demo" ? "demo" : snapshot.provider.name;
-  return <WorkspaceView key={JSON.stringify([snapshot.workspaceKey, mode, snapshot.modelProvider])} snapshot={snapshot} connected={connected} mode={mode} signals={signals} />;
+  return <WorkspaceView key={JSON.stringify([snapshot.workspaceKey, mode, snapshot.modelProvider])} snapshot={snapshot} connected={connected} mode={mode} />;
 }
 
-function WorkspaceView({ snapshot, connected, mode, signals }: { snapshot: Snapshot; connected: boolean; mode: "demo" | "codex" | "claude"; signals: AgentSignal[] }) {
+/** Re-renders every 30 seconds so relative times in the session list stay current. */
+function useNow() {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  }, []);
+  return now;
+}
+
+/** Narrow screens show one panel at a time; wide ones keep the orchestrator beside an open conversation. */
+function useLayoutSpace(): LayoutSpace {
+  const read = () => ({ narrow: window.innerWidth < 900, wide: window.innerWidth >= 1500 });
+  const [space, setSpace] = useState(read);
+  useEffect(() => {
+    const update = () => setSpace((current) => {
+      const next = read();
+      return current.narrow === next.narrow && current.wide === next.wide ? current : next;
+    });
+    window.addEventListener("resize", update);
+    return () => window.removeEventListener("resize", update);
+  }, []);
+  return space;
+}
+
+const orchestratorDraftKey = "orchestrator:new";
+
+function WorkspaceView({ snapshot, connected, mode }: { snapshot: Snapshot; connected: boolean; mode: "demo" | "codex" | "claude" }) {
   const { project, provider } = snapshot;
   const [storageUnavailable, setStorageUnavailable] = useState(false);
   useEffect(() => {
@@ -209,30 +229,34 @@ function WorkspaceView({ snapshot, connected, mode, signals }: { snapshot: Snaps
   const agents = useMemo(() => snapshot.agents.map((agent) => ({ ...agent, status: effectiveAgentStatus(agent) })), [snapshot.agents]);
   const [preferences] = useState(() => workspacePreferences(snapshot.workspaceKey, mode, snapshot.modelProvider));
   const [saved] = useState(preferences.readView);
-  const [savedCamera] = useState(preferences.readCamera);
-  const [savedNodePositions] = useState(preferences.readNodePositions);
   const [composerSizes, setComposerSizes] = useState(preferences.readComposers);
   const composerSizesRef = useRef(composerSizes);
-  const [leftOpen, setLeftOpen] = useState(saved.leftOpen);
-  const [inboxReadSequence, setInboxReadSequence] = useState(preferences.readInboxReadSequence);
+  const [layout, setLayoutState] = useState(preferences.readLayout);
+  const [centerView, setCenterViewState] = useState(preferences.readCenterView);
+  const [listView, setListViewState] = useState(preferences.readSessionList);
+  const space = useLayoutSpace();
+  const now = useNow();
+  const [inboxReadSequence] = useState(preferences.readInboxReadSequence);
   const [inboxAcknowledged, setInboxAcknowledged] = useState(preferences.readInboxAcknowledged);
   const [flightLog, setFlightLog] = useState(preferences.readFlightLog);
   const [selectedId, setSelectedId] = useState(saved.selectedId);
-  const [dockId, setDockId] = useState(saved.selectedId);
   const [drafts, setDrafts] = useState(saved.drafts);
   const draftsRef = useRef(saved.drafts);
   const draftRevisions = useRef<Record<string, number>>({});
   const [focus, setFocus] = useState<{ id?: string; count: number }>({ count: 0 });
-  const [chooser, setChooser] = useState<{ agentId: string }>();
+  const [orchestratorFocus, setOrchestratorFocus] = useState<{ id?: string; count: number }>({ count: 0 });
   const [projectDetails, setProjectDetails] = useState(false);
-  const projectIds = snapshot.projects.map(({ id }) => id);
+  // The repositories found in the workspace folders, so a folder of checkouts lists each of them.
+  const filterProjects = snapshot.repositories?.length ? snapshot.repositories : snapshot.projects;
+  const projectIds = filterProjects.map(({ id }) => id);
   const [savedProjectFilter, setSavedProjectFilter] = useState(preferences.readProjectFilter);
   // Checked against the current projects on every render, so removed projects drop out of a saved filter.
   const projectFilter = normalizeProjectFilter(savedProjectFilter, projectIds);
+  const orchestrator = agents.find((agent) => agent.orchestrator && !agent.archivedAt);
   function changeProjectFilter(next: ProjectFilter) {
     setSavedProjectFilter(next);
     preferences.writeProjectFilter(next);
-    // The open chat closes when its task leaves the map. Opening a hidden task from the Inbox still works afterwards.
+    // The open chat closes when its task leaves the list. Opening a hidden task from a notification still works afterwards.
     const open = agents.find((agent) => agent.id === selectedId);
     if (open && !open.archivedAt && !newTaskOpen &&
         !filterAgentsByProject(agents.filter((agent) => !agent.archivedAt), next).some((agent) => agent.id === open.id)) {
@@ -241,14 +265,32 @@ function WorkspaceView({ snapshot, connected, mode, signals }: { snapshot: Snaps
   }
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [newTaskOpen, setNewTaskOpen] = useState(false);
-  const chatOpen = newTaskOpen || agents.some((agent) => agent.id === selectedId);
-  const { bodyRef, resizing, style: dockStyle, resizeHandle } =
-    useDockResizing(preferences, leftOpen, chatOpen);
+  const selected = agents.find((agent) => agent.id === selectedId && agent.id !== orchestrator?.id);
+  const hasConversation = newTaskOpen || Boolean(selected);
+  const sizes = panelSizes(layout, space);
+  const bodyRef = useRef<HTMLElement>(null);
+  const panelWidths = usePanelResizing(preferences, sizes, bodyRef);
   const [newTaskId, setNewTaskId] = useState<string>();
   const [lifecycle, setLifecycle] = useState<{ action: "archive" | "restore" | "delete"; agentId: string }>();
   const chatWindowRef = useRef<HTMLElement>(null);
-  const diff = useDiffPanel(preferences, chatWindowRef, !newTaskOpen && agents.some((agent) => agent.id === selectedId), leftOpen);
+  const diff = useDiffPanel(preferences, chatWindowRef, !newTaskOpen && Boolean(selected) && sizes.conversation !== "rail");
   const archivedToggle = useRef<HTMLButtonElement>(null);
+
+  function setLayout(update: (current: PanelLayout) => PanelLayout) {
+    setLayoutState((current) => {
+      const next = update(current);
+      preferences.writeLayout(next);
+      return next;
+    });
+  }
+  function setCenterView(view: CenterView) {
+    setCenterViewState(view);
+    preferences.writeCenterView(view);
+  }
+  function setListView(view: SessionListView) {
+    setListViewState(view);
+    preferences.writeSessionList(view);
+  }
 
   useEffect(() => {
     const dismissOutside = (event: Event) => {
@@ -280,7 +322,7 @@ function WorkspaceView({ snapshot, connected, mode, signals }: { snapshot: Snaps
         event.stopPropagation();
       }
     };
-    // Capture also catches clicks that map gestures or dock controls handle locally.
+    // Capture also catches clicks that panel controls handle locally.
     document.addEventListener("pointerdown", dismissOutside, true);
     document.addEventListener("click", dismissOutside, true);
     document.addEventListener("keydown", dismissOnEscape, true);
@@ -289,6 +331,19 @@ function WorkspaceView({ snapshot, connected, mode, signals }: { snapshot: Snaps
       document.removeEventListener("click", dismissOutside, true);
       document.removeEventListener("keydown", dismissOnEscape, true);
     };
+  }, []);
+
+  // Ctrl+Alt+1, 2 and 3 bring a panel forward and move focus into it.
+  useEffect(() => {
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      if (!event.ctrlKey || !event.altKey || event.shiftKey || event.metaKey) return;
+      const id = (Object.keys(panelShortcuts) as PanelId[]).find((panel) => event.code === `Digit${panelShortcuts[panel]}`);
+      if (!id) return;
+      event.preventDefault();
+      showPanel(id);
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
   }, []);
 
   useEffect(() => {
@@ -300,32 +355,25 @@ function WorkspaceView({ snapshot, connected, mode, signals }: { snapshot: Snaps
     if (!snapshot.agents.some((agent) => agent.id === newTaskId)) return;
     setNewTaskOpen(false);
     setSelectedId(newTaskId);
-    setDockId(newTaskId);
-    setChooser(undefined);
     setFocus((previous) => ({ count: previous.count + 1 }));
     setNewTaskId(undefined);
-    requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>(".sw-right textarea")?.focus());
+    requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>(".sw-panel--conversation .chat-composer textarea")?.focus());
   }, [snapshot.agents, newTaskId, newTaskOpen]);
 
   useEffect(() => {
-    if (selectedId && !snapshot.agents.some((agent) => agent.id === selectedId)) {
-      setSelectedId(null);
-      setDockId(null);
-    }
+    if (selectedId && !snapshot.agents.some((agent) => agent.id === selectedId)) setSelectedId(null);
   }, [snapshot.agents, selectedId]);
 
   useEffect(() => {
-    preferences.writeView({ leftOpen, selectedId, drafts: draftsRef.current });
-  }, [preferences, leftOpen, selectedId, drafts]);
+    preferences.writeView({ selectedId, drafts: draftsRef.current });
+  }, [preferences, selectedId, drafts]);
 
   useEffect(() => {
-    const persist = () => preferences.writeView({ leftOpen, selectedId, drafts: draftsRef.current });
+    const persist = () => preferences.writeView({ selectedId, drafts: draftsRef.current });
     window.addEventListener("pagehide", persist);
     return () => window.removeEventListener("pagehide", persist);
-  }, [preferences, leftOpen, selectedId]);
+  }, [preferences, selectedId]);
 
-  const selected = agents.find((agent) => agent.id === selectedId);
-  const dockAgent = agents.find((agent) => agent.id === dockId);
   // A usage limit is reported in each chat with a way to try again; it never disables sending.
   const blocked = !connected || !["ready", "demo", "usage-limit"].includes(provider.state);
   const providerNotice = connected && provider.state === "usage-limit"
@@ -335,44 +383,15 @@ function WorkspaceView({ snapshot, connected, mode, signals }: { snapshot: Snaps
   // Workspace-level detail (sign-in steps, save or load failures, usage limits) stays readable without hovering.
   const providerDetail = connected && provider.message && (blocked || provider.state === "usage-limit") ? provider.message : undefined;
   const storageMessage = "Browser storage is unavailable. Drafts and layout changes may not survive reload.";
+  const canCreate = mode !== "demo" && !blocked;
 
   const inboxEvents = useMemo(() => flightLogEvents(agents), [agents]);
 
-  const pendingInboxQuestions = inboxEvents.filter(({ needsInput }) => needsInput);
-  const pendingQuestionIds = new Set(pendingInboxQuestions.map(({ id }) => id));
   const activeConversations = new Map(agents.filter((agent) => !agent.archivedAt).map((agent) => [agent.id, agent]));
-  const logEvents = flightLog.entries.flatMap(({ sequence, event }) => {
-    const conversation = activeConversations.get(event.agentId);
-    if (!conversation) return [];
-    let owner = conversation;
-    const visited = new Set([owner.id]);
-    while (owner.parentId && !visited.has(owner.parentId)) {
-      const parent = activeConversations.get(owner.parentId);
-      if (!parent) break;
-      owner = parent;
-      visited.add(owner.id);
-    }
-    const source = conversation.messages.find(({ id }) => id === event.messageId);
-    const text = source?.text ?? inboxEvents.find(({ id }) => id === event.id)?.text ?? event.status;
-    return [{ ...event, id: String(sequence), agentName: agentAppearance(owner).displayName, text: text.length > 500 ? text.slice(0, 499) + "…" : text }];
-  });
-  const canClearLog = flightLog.entries.some(({ event }) =>
-    activeConversations.has(event.agentId) && !pendingQuestionIds.has(event.id));
-
   useEffect(() => preferences.subscribeFlightLog(setFlightLog), [preferences]);
 
-  const agentIdKey = snapshot.agents.map(({ id }) => id).join("\n");
-  const agentIds = useMemo(() => new Set(agentIdKey ? agentIdKey.split("\n") : []), [agentIdKey]);
   // Saved tasks are loaded once the engine starts connecting; before that, or after a failed load, the list is empty.
   const tasksLoaded = connected && !["connecting", "error"].includes(provider.state);
-  useEffect(() => {
-    if (!tasksLoaded) return;
-    // Drop saved positions of tasks that no longer exist.
-    const stored = preferences.readNodePositions();
-    const kept = nodePositions(stored, agentIds);
-    if (Object.keys(kept).length !== Object.keys(stored).length) preferences.writeNodePositions(kept);
-  }, [preferences, agentIds, tasksLoaded]);
-
 
   useEffect(() => {
     if (!connected || provider.state === "connecting" || (provider.state === "error" && !agents.length)) return;
@@ -382,12 +401,7 @@ function WorkspaceView({ snapshot, connected, mode, signals }: { snapshot: Snaps
     return () => { active = false; };
   }, [agents, connected, inboxEvents, preferences, provider.state]);
 
-  async function clearLog() {
-    const next = await preferences.updateFlightLog((previous) => clearFlightLog(previous, pendingQuestionIds));
-    setFlightLog(next);
-  }
-
-  // Notifications stay in the Inbox until cleared, but count as seen once the Inbox or the task's chat was open.
+  // Activity counts as seen once the task's chat was open.
   const rootOf = (agentId: string) => {
     let owner = activeConversations.get(agentId);
     const visited = new Set<string>();
@@ -400,7 +414,6 @@ function WorkspaceView({ snapshot, connected, mode, signals }: { snapshot: Snaps
   const activeConversationKey = [...activeConversations.keys()].join("\n");
   const activeConversationIds = useMemo(() => new Set(activeConversationKey.split("\n")), [activeConversationKey]);
   const unseen = unreadInbox(flightLog, inboxReadSequence, inboxAcknowledged, rootOf);
-  const inboxHasActivity = unseen.unread;
   const title = documentTitle(unseen.alerts);
   useEffect(() => { document.title = title; }, [title]);
   const icon = documentIcon(unseen.alerts);
@@ -414,78 +427,94 @@ function WorkspaceView({ snapshot, connected, mode, signals }: { snapshot: Snaps
   useEffect(() => {
     window.orchestraDesktop?.setAttention(unseen.alerts, JSON.parse(latestAlertKey) ?? undefined);
   }, [unseen.alerts, latestAlertKey]);
-  // select only sets state, so the first render's copy stays valid.
-  useEffect(() => window.orchestraDesktop?.onOpenAgent((agentId, messageId) => select(agentId, messageId)), []);
-  // A chat left open in a background tab has not been seen, so it acknowledges nothing until the page is shown.
+  // select reads the latest agents through a ref, so the first render's copy stays valid.
+  useEffect(() => window.orchestraDesktop?.onOpenAgent((agentId, messageId) => selectRef.current(agentId, messageId)), []);
+  // A chat in a background tab, or folded to a rail, has not been seen, so it acknowledges nothing until it shows.
   const pageVisible = usePageVisible();
-  const selectedRoot = chatOpen && selectedId && pageVisible ? rootOf(selectedId) : undefined;
+  const visibleRoots = pageVisible ? [
+    selected && !newTaskOpen && !["rail", "hidden"].includes(sizes.conversation) ? rootOf(selected.id) : undefined,
+    orchestrator && !["rail", "hidden"].includes(sizes.orchestrator) ? orchestrator.id : undefined,
+  ].filter((id): id is string => Boolean(id)) : [];
+  const visibleRootKey = visibleRoots.join("\n");
   useEffect(() => {
-    if (!selectedRoot || (inboxAcknowledged[selectedRoot] ?? 0) >= flightLog.sequence) return;
+    const roots = visibleRootKey ? visibleRootKey.split("\n") : [];
+    if (!roots.some((root) => (inboxAcknowledged[root] ?? 0) < flightLog.sequence)) return;
     const kept = Object.entries(inboxAcknowledged).filter(([id]) => activeConversationIds.has(id));
-    const next = { ...Object.fromEntries(kept), [selectedRoot]: flightLog.sequence };
+    const next = { ...Object.fromEntries(kept), ...Object.fromEntries(roots.map((root) => [root, flightLog.sequence])) };
     setInboxAcknowledged(next);
     preferences.writeInboxAcknowledged(next);
-  }, [selectedRoot, flightLog.sequence, inboxAcknowledged, preferences, activeConversationIds]);
+  }, [visibleRootKey, flightLog.sequence, inboxAcknowledged, preferences, activeConversationIds]);
 
-  useEffect(() => {
-    if (!leftOpen || !pageVisible || flightLog.sequence === inboxReadSequence) return;
-    setInboxReadSequence(flightLog.sequence);
-    preferences.writeInboxReadSequence(flightLog.sequence);
-  }, [leftOpen, pageVisible, flightLog.sequence, inboxReadSequence, preferences]);
+
+  /** Brings a panel forward and moves keyboard focus into it. */
+  function showPanel(id: PanelId) {
+    setLayout((current) => emphasize(current, id, current.focused && current.emphasis === id));
+    requestAnimationFrame(() => {
+      const panel = document.getElementById(`workspace-panel-${id}`);
+      const target = panel?.querySelector<HTMLElement>(id === "sessions"
+        ? ".sw-session-main[aria-current='true'], .sw-session-main, .sw-session-search input"
+        : ".chat-composer textarea:not(:disabled), .chat-agent-title, .new-session textarea");
+      target?.focus({ preventScroll: id === "sessions" ? false : true });
+    });
+  }
 
   function select(id: string | null, messageId?: string) {
+    // The orchestrator keeps its own panel; opening it from a notification brings that panel forward. An archived
+    // orchestrator chat opens in the conversation panel like any archived session.
+    if (id && id === orchestrator?.id) {
+      setOrchestratorFocus((previous) => ({ id: messageId, count: previous.count + 1 }));
+      setLayout((current) => emphasize(current, "orchestrator"));
+      return;
+    }
     setNewTaskOpen(false);
     setSelectedId(id);
-    if (id) setDockId(id);
-    setChooser(undefined);
+    if (id) {
+      setLayout((current) => emphasize(current, "conversation", current.focused && current.emphasis === "conversation"));
+    } else {
+      setLayout((current) => current.emphasis === "conversation" ? emphasize(current, "sessions") : current);
+    }
     setFocus((previous) => ({ id: messageId, count: previous.count + 1 }));
+  }
+  const selectRef = useRef(select);
+  selectRef.current = select;
+
+  function openNewSession() {
+    setNewTaskOpen(true);
+    setLayout((current) => emphasize(current, "conversation"));
   }
 
   function dismissNewTask() {
     setNewTaskOpen(false);
+    if (!selected) setLayout((current) => current.emphasis === "conversation" ? emphasize(current, "sessions") : current);
     requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('button[aria-label="New session"]')?.focus());
   }
 
   function closeAgent(restoreFocus: boolean) {
-    const node = restoreFocus && selectedId ? document.querySelector<HTMLElement>(`[data-agent-id="${CSS.escape(selectedId)}"]`) : undefined;
+    const id = selectedId;
     select(null);
-    node?.focus({ preventScroll: true });
+    if (restoreFocus && id) {
+      requestAnimationFrame(() => document.querySelector<HTMLElement>(
+        `.sw-session-main[data-session-id="${CSS.escape(id)}"], [data-agent-id="${CSS.escape(id)}"]`)?.focus({ preventScroll: true }));
+    }
   }
 
   function closeDiff(restoreFocus: boolean) {
     diff.setOpen(false);
-    // The chat dock may be inert until the panel stops covering it.
-    if (restoreFocus) setTimeout(() => document.querySelector<HTMLButtonElement>(".sw-right .sw-diff-toggle")?.focus());
+    if (restoreFocus) setTimeout(() => document.querySelector<HTMLButtonElement>(".sw-panel--conversation .sw-diff-toggle")?.focus());
   }
 
-  function handleStatus(id: string) {
-    const events = activityFor(agents, id);
-    if (events.length > 1) {
-      setChooser({ agentId: id });
-      return;
-    }
-    if (events.length) {
-      select(events[0].agent.id, events[0].messageId);
-      return;
-    }
-    const agent = agents.find((item) => item.id === id);
-    select(id, agent?.messages.findLast((message) => message.role !== "user")?.id);
-  }
-
-  function toggleInbox(open: boolean) {
-    setLeftOpen(open);
-    requestAnimationFrame(() => {
-      const label = open ? "Minimize agent inbox" : "Open agent inbox";
-      document.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`)?.focus();
-    });
-  }
-
-  const canvasAgents = filterAgentsByProject(agents.filter((agent) => !agent.archivedAt), projectFilter).map((agent) => ({
-    ...agent,
-    // A task reads the whole workspace, so only a subagent of a task saved with selected repositories shows one.
-    projectLabel: snapshot.projects.length > 1 && !agent.directTask ? agent.projectId : undefined,
-  }));
   const archivedAgents = agents.filter((agent) => agent.archivedAt);
+  const listedAgents = filterAgentsByProject(agents.filter((agent) => !agent.archivedAt), projectFilter);
+  const sessionRowsList = sessionRows(listedAgents, snapshot.usage?.byAgent);
+  const filteredOut = projectFilter.mode === "projects" && agents.some((agent) => !agent.archivedAt && !agent.orchestrator)
+    && !sessionRowsList.length;
+  const listStatus = !tasksLoaded && !agents.length
+    ? blocked && connected && provider.state === "error"
+      ? { kind: "blocked" as const, message: blockedReason }
+      : { kind: "loading" as const, message: connected ? "Loading sessions…" : "Reconnecting to the local workspace…" }
+    : filteredOut ? { kind: "filtered" as const,
+      message: projectFilter.mode === "projects" && projectFilter.projectIds.length ? "No sessions in the selected projects." : "Select a project to show its sessions." }
+    : undefined;
 
   function subtree(id: string) {
     const ids = new Set([id]);
@@ -522,7 +551,29 @@ function WorkspaceView({ snapshot, connected, mode, signals }: { snapshot: Snaps
     if (action !== "restore") requestAnimationFrame(() => archivedToggle.current?.focus());
   }
 
-  function renderChat(agent: Agent) {
+  function setDraft(key: string, value: string) {
+    draftsRef.current = { ...draftsRef.current, [key]: value };
+    draftRevisions.current[key] = (draftRevisions.current[key] ?? 0) + 1;
+    setDrafts((current) => ({ ...current, [key]: value }));
+  }
+
+  async function startOrchestrator(text: string, choice: ModelChange) {
+    const agentId = await createTask("Orchestrator", { ...choice, orchestrator: true });
+    // The chat that replaces the start composer keeps any text the send did not take.
+    setDraft(agentId, text);
+    setDraft(orchestratorDraftKey, "");
+    await send({ type: "send", agentId, text });
+    if (draftsRef.current[agentId] === text) setDraft(agentId, "");
+  }
+
+  function panelControls(id: PanelId) {
+    return <PanelControls id={id} size={sizes[id]} narrow={space.narrow}
+      onCollapse={() => setLayout((current) => collapse(current, id, hasConversation))}
+      onFocus={() => setLayout((current) => emphasize(current, id, true))}
+      onUnfocus={() => setLayout((current) => ({ ...current, focused: false }))} />;
+  }
+
+  function renderChat(agent: Agent, options: { headerActions: ReactNode; onClose?: () => void; focus: { id?: string; count: number } }) {
     async function submit(type: "send" | "steer", value: string) {
       const revision = draftRevisions.current[agent.id] ?? 0;
       await send({ type, agentId: agent.id, text: value });
@@ -539,9 +590,8 @@ function WorkspaceView({ snapshot, connected, mode, signals }: { snapshot: Snaps
       onOpenAgent={(id) => select(id)}
       onRename={agent.nativeChild ? undefined : (name) => send({ type: "rename", agentId: agent.id, name })}
       onLifecycle={agent.nativeChild ? undefined : (action) => requestLifecycle(action, agent.id)}
-      headerActions={diff.open && diff.layout !== "floating"
-        ? <DiffViewSwitch tab="chat" onTab={diff.setTab} />
-        : <DiffToggle open={diff.showing} onToggle={diff.toggle} />}
+      lifecycleLabels={agent.orchestrator ? { archive: "Start a new orchestrator chat…", delete: "Delete orchestrator chat…" } : undefined}
+      headerActions={options.headerActions}
       onResolveProductQuestion={agent.directTask && !agent.nativeChild
         ? (questionId) => send({ type: "resolveProductQuestion", agentId: agent.id, questionId }) : undefined}
       onResolveCommandApproval={agent.directTask && !agent.nativeChild
@@ -576,27 +626,43 @@ function WorkspaceView({ snapshot, connected, mode, signals }: { snapshot: Snaps
         ? (messageId, text) => send({ type: "editMessage", agentId: agent.id, messageId, text }) : undefined}
       onDeleteQueuedMessage={agent.directTask && !agent.nativeChild
         ? (messageId) => send({ type: "deleteQueuedMessage", agentId: agent.id, messageId }) : undefined}
+      onSteerQueuedMessage={agent.directTask && !agent.nativeChild
+        ? (messageId) => send({ type: "steerQueuedMessage", agentId: agent.id, messageId }) : undefined}
       onCancel={() => send({ type: "cancel", agentId: agent.id })}
       onResumeQueue={() => send({ type: "resumeQueue", agentId: agent.id })}
-      onClose={() => closeAgent(true)}
+      onClose={options.onClose}
       disabled={blocked || Boolean(agent.unavailableReason) || Boolean(agent.archivedAt) || Boolean(agent.lifecycleBusy)}
       disabledReason={agent.unavailableReason ?? (blocked ? blockedReason : undefined)}
       providerNotice={providerNotice}
-      focusMessageId={focus.id}
-      focusRequest={focus.count}
+      focusMessageId={options.focus.id}
+      focusRequest={options.focus.count}
     />;
   }
 
-  const inboxToggleLabel = leftOpen ? "Hide agent inbox" : "Open agent inbox";
-  const InboxIcon = inboxHasActivity ? LuMessageSquareDot : LuMessageSquare;
-  const inboxToggle = (
-    <button type="button" className={`interface-icon-button sw-inbox-button${leftOpen ? "" : " sw-inbox-toggle"}`}
-      aria-label={inboxToggleLabel} title={inboxToggleLabel} aria-expanded={leftOpen}
-      aria-controls="workspace-inbox-window" data-inbox-alert={inboxHasActivity}
-      onClick={() => toggleInbox(!leftOpen)}>
-      <InboxIcon aria-hidden="true" strokeWidth={1.5} />
-    </button>
-  );
+  const unfocusOnEscape = (id: PanelId) => (event: KeyboardEvent<HTMLElement>) => {
+    if (event.key !== "Escape" || !layout.focused || layout.emphasis !== id || event.defaultPrevented) return;
+    event.stopPropagation();
+    setLayout((current) => ({ ...current, focused: false }));
+  };
+  const workingCount = sessionRowsList.filter(({ agent }) => agent.status === "working").length;
+  const listAttention = sessionRowsList.filter(({ agent }) => agent.status === "attention" || agent.status === "error").length;
+
+  const centerHeader = <PanelHeader title={<>Sessions <span className="sw-panel-count">{sessionRowsList.length}</span></>}
+    controls={panelControls("sessions")}>
+    <div className="sw-view-switch" role="group" aria-label="Session view">
+      <button type="button" aria-pressed={centerView === "list"} onClick={() => setCenterView("list")} title="List">
+        <LuList aria-hidden="true" /><span>List</span></button>
+      <button type="button" aria-pressed={centerView === "cards"} onClick={() => setCenterView("cards")} title="Cards">
+        <LuLayoutGrid aria-hidden="true" /><span>Cards</span></button>
+    </div>
+    <button ref={archivedToggle} className="interface-icon-button sw-archived-toggle" type="button" aria-expanded={archiveOpen}
+      aria-label={`Archived (${archivedAgents.length})`} title={`Archived (${archivedAgents.length})`}
+      onClick={() => setArchiveOpen(!archiveOpen)}><LuArchive aria-hidden="true" strokeWidth={1.5} /></button>
+    {canCreate && <button className="interface-icon-button" type="button"
+      aria-label="New session" title="New session" onClick={openNewSession}>
+      <LuPlus aria-hidden="true" strokeWidth={1.5} />
+    </button>}
+  </PanelHeader>;
 
   return (
     <div className="sw-app">
@@ -615,7 +681,7 @@ function WorkspaceView({ snapshot, connected, mode, signals }: { snapshot: Snaps
               onClick={() => changeProjectFilter(workspaceFilter)}><strong>Workspace</strong><span>Show every task</span></button>
             <fieldset>
               <legend>Show tasks in</legend>
-              {snapshot.projects.map((entry) => <label key={entry.id}>
+              {filterProjects.map((entry) => <label key={entry.id}>
                 <input type="checkbox" checked={isProjectChecked(projectFilter, entry.id)}
                   onChange={(event) => changeProjectFilter(toggleProject(projectFilter, entry.id, event.target.checked, projectIds))} />
                 <span><strong>{entry.id}</strong><span>{entry.path}</span></span>
@@ -632,85 +698,93 @@ function WorkspaceView({ snapshot, connected, mode, signals }: { snapshot: Snaps
           <LuTriangleAlert aria-hidden="true" /><span>Storage unavailable</span></span>}
         {snapshot.usage && <WorkspaceUsage usage={snapshot.usage} />}
       </header>
-      <main ref={bodyRef} className={`sw-body ${chatOpen ? "is-agent-open" : ""} ${leftOpen ? "is-inbox-open" : ""} ${resizing ? "is-resizing" : ""}`}
-        style={{ ...dockStyle, ...diff.style }} data-diff-layout={diff.open ? diff.layout : undefined}
->
-        {!leftOpen && inboxToggle}
-        <aside id="workspace-inbox-window" className="sw-dock sw-left" aria-label="Inbox window" hidden={!leftOpen}>
-          <div className="sw-dock-inner">
-            <WorkspaceInbox toggle={leftOpen ? inboxToggle : undefined} events={logEvents} onOpen={select} onClose={() => toggleInbox(false)}
-              onClear={clearLog}
-              canClear={canClearLog} />
-          </div>
-          {leftOpen && <>
-            {resizeHandle("left")}
-            {resizeHandle("bottom")}
-            {resizeHandle("corner")}
-          </>}
-        </aside>
-        <section className="sw-canvas">
-          <div className="sw-map-actions">
-            <button ref={archivedToggle} className="sw-map-action sw-archived-toggle" type="button" aria-expanded={archiveOpen}
-              aria-label={`Archived (${archivedAgents.length})`} title={`Archived (${archivedAgents.length})`}
-              onClick={() => setArchiveOpen(!archiveOpen)}><LuArchive aria-hidden="true" /></button>
-            {mode !== "demo" && !blocked && <button className="sw-map-action" type="button"
-              aria-label="New session" title="New session" onClick={() => setNewTaskOpen(true)}>
-              <LuPlus aria-hidden="true" />
-            </button>}
-          </div>
-          <WorkspaceCanvas agents={canvasAgents} signals={signals} selectedId={selectedId} onSelect={select} onStatus={handleStatus}
-            chatWindowRef={chatWindowRef} emptyMessage={blocked ? blockedReason
-              : projectFilter.mode === "projects" && agents.some((agent) => !agent.archivedAt)
-                ? projectFilter.projectIds.length ? "No tasks in the selected projects." : "Select a project to show its tasks."
-                : undefined} initialCamera={savedCamera} onCameraChange={preferences.writeCamera}
-            initialTaskPositions={savedNodePositions} onTaskPositionsChange={(positions) =>
-              preferences.writeNodePositions(nodePositions(positions, agentIds))} />
-          {archiveOpen && <section className="sw-archive-list" aria-label="Archived agents" onKeyDown={(event) => {
-            if (event.key === "Escape") { event.stopPropagation(); setArchiveOpen(false); archivedToggle.current?.focus(); }
-          }}>
-            <header><strong>Archived agents</strong><button type="button" aria-label="Close archived agents" onClick={() => { setArchiveOpen(false); archivedToggle.current?.focus(); }}>×</button></header>
-            {!archivedAgents.length && <p>No archived agents.</p>}
-            {archivedAgents.map((agent) => {
-              const parent = agents.find((entry) => entry.id === agent.parentId);
-              return <article key={agent.id}>
-                <button type="button" onClick={() => { select(agent.id); setArchiveOpen(false); }}>{agentAppearance(agent).displayName}</button>
-                {parent && <small>Parent: {agentAppearance(parent).displayName}</small>}
-                <small>Archived {new Date(agent.archivedAt!).toLocaleString()}</small>
-                {!agent.nativeChild && <div><button type="button" disabled={!connected || agent.lifecycleBusy} onClick={() => requestLifecycle("restore", agent.id)}>Restore</button>
-                  <button type="button" disabled={!connected || agent.lifecycleBusy} onClick={() => requestLifecycle("delete", agent.id)}>Delete permanently…</button></div>}
-              </article>;
-            })}
-          </section>}
-          {chooser && <div className="sw-activity" role="dialog" aria-label="Events needing attention" onKeyDown={(event) => {
-            if (event.key === "Escape") { event.stopPropagation(); setChooser(undefined); }
-          }}>
-            <header><strong>Needs attention</strong><button type="button" aria-label="Close events" onClick={() => setChooser(undefined)}>×</button></header>
-            {activityFor(agents, chooser.agentId).map((event, index) => <button key={`${event.agent.id}:${event.messageId}`} type="button" autoFocus={index === 0} onClick={() => select(event.agent.id, event.messageId)}><strong>{snapshot.projects.length > 1 && event.agent.projectId ? `${event.agent.projectId} / ` : ""}{agentAppearance(event.agent).displayName}</strong><span>{event.text}</span></button>)}
-          </div>}
-        </section>
-        <aside ref={chatWindowRef} className="sw-dock sw-right" aria-label={newTaskOpen ? "Session composer" : "Agent chat"}
-          inert={(!selected && !newTaskOpen) || diff.coversChat} onKeyDown={(event) => {
-            if (event.key !== "Escape") return;
+      {space.narrow && <PanelTabs active={layout.emphasis} onSelect={showPanel}
+        badges={{ sessions: listAttention ? String(listAttention) : undefined }} />}
+      <main ref={bodyRef} className={`sw-body${space.narrow ? " is-narrow" : ""}${panelWidths.resizing ? " is-resizing" : ""}`}
+        style={{ ...panelWidths.style, gridTemplateColumns: panelIds.map((id) => panelColumn(id, sizes[id])).join(" ") }}>
+        <WorkspacePanel id="orchestrator" size={sizes.orchestrator} icon={<LuMessagesSquare strokeWidth={1.5} />}
+          onExpand={() => showPanel("orchestrator")} onKeyDown={unfocusOnEscape("orchestrator")}>
+          {orchestrator
+            ? renderChat(orchestrator, {
+              headerActions: panelControls("orchestrator"),
+              focus: orchestratorFocus,
+            })
+            : <OrchestratorStart header={<PanelHeader title="Orchestrator" controls={panelControls("orchestrator")} />}
+              draft={drafts[orchestratorDraftKey] ?? ""}
+              onDraftChange={(value) => setDraft(orchestratorDraftKey, value)}
+              blocked={blocked || mode === "demo"} blockedReason={mode === "demo" ? "The demo has no orchestrator chat to start." : blocked ? blockedReason : undefined}
+              onStart={startOrchestrator} />}
+        </WorkspacePanel>
+        <WorkspacePanel id="sessions" size={sizes.sessions} edge={panelWidths.handle("orchestrator", "sessions")} icon={<LuList strokeWidth={1.5} />}
+          badge={listAttention ? { label: String(listAttention), tone: "attention" } : workingCount ? { label: String(workingCount), tone: "working" } : undefined}
+          onExpand={() => showPanel("sessions")} onKeyDown={unfocusOnEscape("sessions")}>
+          <section className="sw-sessions" aria-label="Sessions">
+            {centerHeader}
+            <SessionList display={centerView === "cards" ? "cards" : "rows"} rows={sessionRowsList} view={listView} onViewChange={setListView} selectedId={selected?.id ?? null}
+                onSelect={(id) => select(id, agents.find((agent) => agent.id === id)?.messages.findLast((message) => message.role !== "user")?.id)}
+                onClearSelection={() => { if (selectedId) select(null); }}
+                onRename={(id, name) => send({ type: "rename", agentId: id, name })}
+                onArchive={(id) => requestLifecycle("archive", id)} onDelete={(id) => requestLifecycle("delete", id)} onCancel={(id) => send({ type: "cancel", agentId: id })}
+                now={now} status={listStatus} onNewSession={canCreate ? openNewSession : undefined} disabled={blocked} />
+            {archiveOpen && <section className="sw-archive-list" aria-label="Archived agents" onKeyDown={(event) => {
+              if (event.key === "Escape") { event.stopPropagation(); setArchiveOpen(false); archivedToggle.current?.focus(); }
+            }}>
+              <header><strong>Archived agents</strong><button type="button" aria-label="Close archived agents" onClick={() => { setArchiveOpen(false); archivedToggle.current?.focus(); }}>×</button></header>
+              {!archivedAgents.length && <p>No archived agents.</p>}
+              {archivedAgents.map((agent) => {
+                const parent = agents.find((entry) => entry.id === agent.parentId);
+                return <article key={agent.id}>
+                  <button type="button" onClick={() => { select(agent.id); setArchiveOpen(false); }}>{agentAppearance(agent).displayName}</button>
+                  {parent && <small>Parent: {agentAppearance(parent).displayName}</small>}
+                  <small>Archived {new Date(agent.archivedAt!).toLocaleString()}</small>
+                  {!agent.nativeChild && <div><button type="button" disabled={!connected || agent.lifecycleBusy} onClick={() => requestLifecycle("restore", agent.id)}>Restore</button>
+                    <button type="button" disabled={!connected || agent.lifecycleBusy} onClick={() => requestLifecycle("delete", agent.id)}>Delete permanently…</button></div>}
+                </article>;
+              })}
+            </section>}
+          </section>
+        </WorkspacePanel>
+        <WorkspacePanel id="conversation" size={sizes.conversation} edge={panelWidths.handle("sessions", "conversation")} icon={<LuMessageSquare strokeWidth={1.5} />}
+          railLabel={newTaskOpen ? "New session" : selected ? agentAppearance(selected).displayName : undefined}
+          badge={selected && !newTaskOpen ? { label: "", tone: "muted", dot: selected.status } : undefined}
+          onExpand={() => showPanel("conversation")} panelRef={chatWindowRef} style={diff.style}
+          attributes={{ "data-diff-layout": diff.open ? diff.layout : undefined }}
+          onKeyDown={(event) => {
+            if (event.key !== "Escape" || event.defaultPrevented) return;
             event.stopPropagation();
             if (diff.open) closeDiff(true);
+            else if (layout.focused && layout.emphasis === "conversation") setLayout((current) => ({ ...current, focused: false }));
             else if (!newTaskOpen) closeAgent(true);
           }}>
-          <div className="sw-dock-inner">
-            <div className="sw-conversation" hidden={newTaskOpen}>{dockAgent && renderChat(dockAgent)}</div>
-            <NewSessionComposer open={newTaskOpen} blocked={blocked}
-              onCancel={dismissNewTask} onCreate={createTask}
-              onSend={(agentId, text) => send({ type: "send", agentId, text })}
-              onStarted={setNewTaskId} />
+          <div className="sw-conversation" hidden={newTaskOpen} inert={diff.coversChat}>
+            {selected
+              ? renderChat(selected, {
+                headerActions: <>{diff.open && diff.layout !== "floating"
+                  ? <DiffViewSwitch tab="chat" onTab={diff.setTab} />
+                  : <DiffToggle open={diff.showing} onToggle={diff.toggle} />}{panelControls("conversation")}</>,
+                onClose: () => closeAgent(true), focus,
+              })
+              : <section className="workspace-chat" aria-label="No session selected">
+                <PanelHeader title="Conversation" controls={panelControls("conversation")} />
+                <div className="sw-panel-empty" role="status">
+                  <LuMessageSquare aria-hidden="true" strokeWidth={1.2} />
+                  <p><strong>No session selected</strong></p>
+                  <p>Pick a session from the list to open its conversation here.</p>
+                  {canCreate && <button type="button" className="sw-session-cta" onClick={openNewSession}>New session</button>}
+                </div>
+              </section>}
           </div>
-          {/* Beside the changes panel, the panel's own handle sets the split; the chat keeps its saved width for later. */}
-          {(selected || newTaskOpen) && !(diff.open && diff.layout === "floating") && resizeHandle("right")}
-        </aside>
-        <DiffPanel agent={dockAgent} open={diff.open} layout={diff.layout} tab={diff.tab} onTab={diff.setTab} resizing={diff.resizing}
-          resizeHandle={diff.resizeHandle} onClose={closeDiff} />
+          <NewSessionComposer open={newTaskOpen} blocked={blocked}
+            onCancel={dismissNewTask} onCreate={createTask}
+            onSend={(agentId, text) => send({ type: "send", agentId, text })}
+            onStarted={setNewTaskId} />
+          <DiffPanel agent={selected} open={diff.open} layout={diff.layout} tab={diff.tab} onTab={diff.setTab} resizing={diff.resizing}
+            resizeHandle={diff.resizeHandle} onClose={closeDiff} />
+        </WorkspacePanel>
       </main>
       <TaskLifecycleDialog action={lifecycle?.action}
         agentName={lifecycleAgent && agentAppearance(lifecycleAgent).displayName}
-        affectedCount={affected.length} hasRunning={hasRunning} connected={connected}
+        affectedCount={affected.length} hasRunning={hasRunning} connected={connected} orchestrator={Boolean(lifecycleAgent?.orchestrator)}
         onDismiss={() => setLifecycle(undefined)} onConfirm={applyLifecycle} />
     </div>
   );

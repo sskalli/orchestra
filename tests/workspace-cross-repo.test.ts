@@ -116,6 +116,77 @@ test("a new task reads the whole workspace from its own folder and starts read-o
   assert.equal(runtime.snapshot().agents.length, 1);
 });
 
+test("the orchestrator is an ordinary task marked on the server, and asking again opens the same one", async (t) => {
+  const fixture = crossRepoFixture(t);
+  if (!fixture) return;
+  const { runtime, internal } = fixture;
+  const plain = String(await runtime.command({ type: "createTask", name: "Plain chat" }));
+  const orchestrator = String(await runtime.command({ type: "createTask", name: "Orchestrator", orchestrator: true }));
+  assert.notEqual(orchestrator, plain);
+  assert.equal(internal.sessions.get(plain).agent.orchestrator, undefined, "a new chat stays an ordinary session");
+  assert.equal(internal.sessions.get(orchestrator).agent.orchestrator, true);
+  assert.equal(await runtime.command({ type: "createTask", name: "Orchestrator", orchestrator: true }), orchestrator);
+  assert.equal(runtime.snapshot().agents.filter((agent) => agent.orchestrator).length, 1);
+  await runtime.command({ type: "archive", agentId: orchestrator });
+  const replacement = String(await runtime.command({ type: "createTask", name: "Orchestrator", orchestrator: true }));
+  assert.notEqual(replacement, orchestrator, "an archived orchestrator is replaced by a new one");
+  await assert.rejects(runtime.command({ type: "restore", agentId: orchestrator }), /Archive the current orchestrator chat/,
+    "restoring an old orchestrator chat would make two");
+  await runtime.command({ type: "archive", agentId: replacement });
+  await runtime.command({ type: "restore", agentId: orchestrator });
+  assert.equal(await runtime.command({ type: "createTask", name: "Orchestrator", orchestrator: true }), orchestrator);
+});
+
+test("the orchestrator lists, reads, starts and messages other sessions, and never answers for the user", async (t) => {
+  const fixture = crossRepoFixture(t);
+  if (!fixture) return;
+  const { runtime, internal, requests, call, complete, grant } = fixture;
+  const worker = String(await runtime.command({ type: "createTask", name: "API fix" }));
+  grant(worker, "api");
+  const orchestratorId = String(await runtime.command({ type: "createTask", name: "Orchestrator", orchestrator: true }));
+  const starts = requests.filter(({ method }) => method === "thread/start");
+  const toolNames = (index: number) => starts[index].params.dynamicTools.map(({ name }: { name: string }) => name);
+  assert.deepEqual(toolNames(0), ["raise_product_decision", "resolve_product_question"], "ordinary sessions get no session tools");
+  assert.deepEqual(toolNames(1).slice(2), ["list_sessions", "read_session", "start_session", "message_session"]);
+  assert.match(starts[1].params.developerInstructions, /orchestrator chat/);
+  assert.doesNotMatch(starts[0].params.developerInstructions, /orchestrator chat/);
+
+  const workerSession = internal.sessions.get(worker);
+  await runtime.command({ type: "send", agentId: worker, text: "Fix the API." });
+  assert.equal((await call(workerSession, "list_sessions")).success, false, "only the orchestrator has the session tools");
+  workerSession.agent.messages.push({ id: "q1", role: "system", kind: "action", text: "Product decision from API fix: Keep v1?",
+    productQuestion: { status: "pending" }, createdAt: Date.now() });
+
+  const orchestrator = internal.sessions.get(orchestratorId);
+  await runtime.command({ type: "send", agentId: orchestratorId, text: "What is going on?" });
+  const listed = await call(orchestrator, "list_sessions");
+  assert.equal(listed.success, true, listed.text);
+  const { sessions } = JSON.parse(listed.text);
+  assert.deepEqual(sessions.map(({ name }: { name: string }) => name), ["API fix"], "the orchestrator does not list itself");
+  assert.deepEqual(sessions[0].writableRepositories, ["api"]);
+  assert.deepEqual(sessions[0].waitingForUser, ["question"]);
+
+  const read = JSON.parse((await call(orchestrator, "read_session", { sessionId: worker, messages: 2 })).text);
+  assert.deepEqual(read.messages.map(({ role }: { role: string }) => role), ["user", "system"]);
+  assert.equal(read.messages[1].pendingQuestion, true);
+  assert.equal((await call(orchestrator, "read_session", { sessionId: orchestratorId })).success, false, "it cannot read itself as a session");
+
+  // The worker is busy, so the message waits in its queue, and the pending question stays the user's.
+  const sent = JSON.parse((await call(orchestrator, "message_session", { sessionId: worker, message: "Keep v1." })).text);
+  assert.equal(sent.delivered, "queued until its current turn ends");
+  assert.equal(workerSession.agent.messages.at(-1).text, "From the orchestrator: Keep v1.");
+  assert.equal(workerSession.agent.messages.find(({ id }: { id: string }) => id === "q1").productQuestion.status, "pending");
+
+  const started = JSON.parse((await call(orchestrator, "start_session", { name: "Docs pass", message: "Update the README." })).text);
+  const created = internal.sessions.get(started.sessionId);
+  assert.equal(created.agent.name, "Docs pass");
+  assert.equal(created.agent.orchestrator, undefined);
+  assert.equal(created.agent.messages.find(({ role }: { role: string }) => role === "user").text, "From the orchestrator: Update the README.");
+  assert.equal(requests.findLast(({ method }) => method === "turn/start").params.threadId, created.threadId, "the new session starts working");
+
+  complete(orchestrator);
+});
+
 test("native Codex permission requests become one-time decisions in the task chat", async (t) => {
   const fixture = crossRepoFixture(t);
   if (!fixture) return;
@@ -365,6 +436,71 @@ test("an imperative answer resolves a product question in a writable turn", asyn
   complete(task);
 });
 
+test("an answer sent while the agent works carries the pending questions so the agent can resolve them", async (t) => {
+  const fixture = crossRepoFixture(t);
+  if (!fixture) return;
+  const { runtime, internal, requests, call, complete } = fixture;
+  const agentId = String(await runtime.command({ type: "createTask", name: "Storage", projectIds: [] }));
+  const task = internal.sessions.get(agentId);
+  const getQuestion = () => runtime.snapshot().agents.find(({ id }) => id === agentId)?.messages
+    .find((message) => message.productQuestion);
+
+  await runtime.command({ type: "send", agentId, text: "Plan image storage." });
+  const asked = await call(task, "raise_product_decision", { question: "Store images in Postgres?" });
+  assert.equal(asked.success, true, asked.text);
+  const { questionId } = JSON.parse(asked.text);
+  complete(task);
+
+  await runtime.command({ type: "send", agentId, text: "Resume the work." });
+  const answer = "Postgres is fine.";
+  await runtime.command({ type: "steer", agentId, text: answer });
+  const steered = requests.findLast(({ method }) => method === "turn/steer")?.params;
+  assert.equal(steered.input[0].text, answer);
+  assert.deepEqual(JSON.parse(steered.additionalContext.orchestra_pending_questions.value).questions.map(({ id }: { id: string }) => id),
+    [questionId]);
+  const resolution = await call(task, "resolve_product_question", { questionId });
+  assert.equal(resolution.success, true, resolution.text);
+  const answerMessage = runtime.snapshot().agents.find(({ id }) => id === agentId)?.messages
+    .find(({ role, text }) => role === "user" && text === answer);
+  assert(answerMessage);
+  assert.deepEqual(getQuestion()?.productQuestion, { status: "answered", answerMessageId: answerMessage.id });
+
+  await runtime.command({ type: "steer", agentId, text: "Thanks." });
+  assert.equal(requests.findLast(({ method }) => method === "turn/steer")?.params.additionalContext, undefined,
+    "no context once nothing is pending");
+  complete(task);
+});
+
+test("a queued answer steered into the running turn keeps its question answered and its answer prefix", async (t) => {
+  const fixture = crossRepoFixture(t);
+  if (!fixture) return;
+  const { runtime, internal, requests, call, complete } = fixture;
+  const agentId = String(await runtime.command({ type: "createTask", name: "Storage", projectIds: [] }));
+  const task = internal.sessions.get(agentId);
+  const agent = () => runtime.snapshot().agents.find(({ id }) => id === agentId)!;
+
+  await runtime.command({ type: "send", agentId, text: "Plan image storage." });
+  const asked = await call(task, "raise_product_decision", { question: "Store images in Postgres?" });
+  const { questionId } = JSON.parse(asked.text);
+  complete(task);
+  await runtime.command({ type: "send", agentId, text: "Resume the work." });
+  await runtime.command({ type: "answerProductQuestion", agentId, questionId, text: "Postgres is fine." });
+  const answer = agent().messages.find(({ answersProductQuestionId }) => answersProductQuestionId === questionId)!;
+  assert.equal(answer.state, "queued");
+
+  await runtime.command({ type: "steerQueuedMessage", agentId, messageId: answer.id });
+  const steered = requests.findLast(({ method }) => method === "turn/steer")?.params;
+  assert.equal(steered.expectedTurnId, task.run.turn.id);
+  assert.match(steered.input[0].text, /^My answer to this product decision:\n\n.*Store images in Postgres\?\n\nAnswer: Postgres is fine\.$/);
+  assert.equal(agent().queueDepth, 0);
+  const delivered = agent().messages.at(-1)!;
+  assert.equal(delivered.id, answer.id);
+  assert.equal(delivered.state, undefined);
+  assert.deepEqual(agent().messages.find(({ id }) => id === questionId)?.productQuestion, { status: "answered", answerMessageId: answer.id });
+  complete(task);
+  assert.equal(requests.filter(({ method }) => method === "turn/start").length, 2, "the steered answer does not start another turn");
+});
+
 test("direct tasks observe only their native children and recover their history without reopening them", async (t) => {
   const fixture = crossRepoFixture(t);
   if (!fixture) return;
@@ -558,7 +694,7 @@ test("a reply sent while the agent is working can resolve the question it answer
   complete(task);
 });
 
-test("a Codex repository task has network and tool caches, and its subagents ask on the task's card", async (t) => {
+test("a Codex repository task has tool caches, network only once allowed, and its subagents ask on the task's card", async (t) => {
   const fixture = crossRepoFixture(t);
   if (!fixture) return;
   const { runtime, internal, projects, requests, complete, grant } = fixture;
@@ -569,7 +705,7 @@ test("a Codex repository task has network and tool caches, and its subagents ask
   await runtime.command({ type: "send", agentId, text: "Install the dependencies in a subagent." });
   const policy = requests.findLast(({ method }) => method === "turn/start")?.params.sandboxPolicy;
   assert.equal(policy.type, "workspaceWrite");
-  assert.equal(policy.networkAccess, true, "git fetch, push and package installs work without asking");
+  assert.equal(policy.networkAccess, false, "write access does not open the network");
   assert.ok(policy.writableRoots.includes(api.path));
   const npmCache = join(homedir(), ".npm");
   if (existsSync(npmCache)) assert.ok(policy.writableRoots.includes(npmCache), "package manager caches are writable");
@@ -605,6 +741,19 @@ test("a Codex repository task has network and tool caches, and its subagents ask
   internal.onEvent({ method: "serverRequest/resolved", params: { threadId: "installer-thread", requestId: "child-file" } });
   assert.equal(card().at(-1)?.commandApproval?.status, "expired");
 
+  // Allowing network access for the task turns it on for later turns; Codex cannot limit it to one host.
+  await internal.onRequest({ id: "network", method: "item/permissions/requestApproval", params: {
+    threadId: task.threadId, turnId: task.run.turn.id, itemId: "network", cwd: api.path, reason: "Fetch dependencies.",
+    permissions: { network: { enabled: true } } } });
+  const network = card().at(-1)!;
+  assert.equal(network.commandApproval?.network, "Network access");
+  await runtime.command({ type: "resolveCommandApproval", agentId, requestId: network.id, decision: "approveForSession" });
+  assert.deepEqual(runtime.snapshot().agents.find(({ id }) => id === agentId)!.grantedHosts, ["*"]);
+
+  complete(task);
+  await runtime.command({ type: "send", agentId, text: "Install again." });
+  assert.equal(requests.findLast(({ method }) => method === "turn/start")?.params.sandboxPolicy.networkAccess, true);
+  assert.equal(requests.findLast(({ method }) => method === "turn/start")?.params.networkHosts, undefined, "Codex gets no Claude-only field");
   complete(task);
   // Once the task's turn has ended, a subagent's request is declined with a note in the subagent's chat.
   await internal.onRequest({ id: "late", method: "item/commandExecution/requestApproval", params: {

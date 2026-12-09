@@ -152,6 +152,7 @@ test("Claude permission prompts become approval cards and return the user's deci
   let bashDecision: any;
   let writeDecision: any;
   let subagentDecision: any;
+  let sandboxedDecision: any;
   const rule = { type: "addRules", rules: [{ toolName: "Bash", ruleContent: "npm test" }], behavior: "allow" };
   // Claude Code usually suggests saving rules to the repo's local settings or switching mode; neither may outlast the task.
   const suggestions = [{ ...rule, destination: "localSettings" }, { type: "setMode", mode: "acceptEdits", destination: "session" }];
@@ -160,16 +161,19 @@ test("Claude permission prompts become approval cards and return the user's deci
       const first = await io.nextUser();
       const signal = new AbortController().signal;
       yield { type: "system", subtype: "task_started", task_id: "agent-1", tool_use_id: "tool-9", description: "Clean the build", subagent_type: "general-purpose" };
-      bashDecision = await io.options.canUseTool("Bash", { command: "npm test", description: "Run the tests" }, { signal, suggestions });
+      // A command that stays in the sandbox runs without a card, even in a task that may write nowhere yet.
+      sandboxedDecision = await io.options.canUseTool("Bash", { command: "sleep 5; echo done" }, { signal });
+      bashDecision = await io.options.canUseTool("Bash", { command: "npm test", description: "Run the tests", dangerouslyDisableSandbox: true },
+        { signal, suggestions });
       writeDecision = await io.options.canUseTool("Write", { file_path: "/elsewhere/notes.md", content: "x" },
         { signal, blockedPath: "/elsewhere/notes.md" });
-      subagentDecision = await io.options.canUseTool("Bash", { command: "rm -rf build" }, { signal, agentID: "agent-1" });
+      subagentDecision = await io.options.canUseTool("Bash", { command: "rm -rf build", dangerouslyDisableSandbox: true }, { signal, agentID: "agent-1" });
       const edits = io.options.hooks.PreToolUse.find(({ matcher }: { matcher: string }) => matcher.includes("Write") && !matcher.includes("Read"));
       assert.deepEqual(edits.matcher.split("|").sort(), ["Edit", "MultiEdit", "NotebookEdit", "Write"]);
       const hook = await edits.hooks[0]({}, "tool-1", { signal });
       assert.equal(hook.hookSpecificOutput.permissionDecision, "ask");
-      assert.equal(io.options.sandbox.autoAllowBashIfSandboxed, false, "a task that may write nowhere asks before commands");
-      assert.equal(io.options.sandbox.filesystem, undefined, "a task that may write nowhere gets no extra writable folders");
+      assert.equal(io.options.sandbox.autoAllowBashIfSandboxed, true, "sandboxed commands run without asking from the first turn");
+      assert.deepEqual(io.options.additionalDirectories, [], "a task that may write nowhere gets no repository to write");
       yield { type: "system", subtype: "task_notification", task_id: "agent-1", tool_use_id: "tool-9", status: "completed", summary: "Done" };
       yield result([first.uuid]);
     },
@@ -178,9 +182,10 @@ test("Claude permission prompts become approval cards and return the user's deci
   await runtime.command({ type: "send", agentId, text: "Run the tests" });
   const approvals = () => agent(agentId).messages.filter(({ commandApproval }) => commandApproval?.status === "pending");
   const command = await until(() => approvals()[0], "the command approval");
-  assert.equal(command.text, "Permission requested to run a command.", "a sandboxed command is not called an escape from the sandbox");
+  assert.equal(command.text, "Permission requested to run a command outside the sandbox.");
   assert.equal(command.commandApproval?.command, "npm test");
-  assert.match(command.commandApproval?.reason ?? "", /^This task can't write to the workspace yet/);
+  assert.match(command.commandApproval?.reason ?? "", /^The agent asked to run this command without the sandbox\./);
+  assert.match(command.commandApproval?.reason ?? "", /lets later commands write the repository this one runs in, inside the sandbox\.$/);
   assert.match(command.commandApproval?.reason ?? "", /describes it as “Run the tests”/);
   assert.deepEqual(command.commandApproval?.choices, ["approve", "approveForSession", "decline"]);
   await runtime.command({ type: "resolveCommandApproval", agentId, requestId: command.id, decision: "approveForSession" });
@@ -197,7 +202,8 @@ test("Claude permission prompts become approval cards and return the user's deci
   assert.match(forwarded.commandApproval?.reason ?? "", /^Asked by the background agent “Clean the build”\./);
   await runtime.command({ type: "resolveCommandApproval", agentId, requestId: forwarded.id, decision: "decline" });
   await until(() => agent(agentId).status === "done", "the turn");
-  assert.deepEqual(bashDecision, { behavior: "allow", updatedInput: { command: "npm test", description: "Run the tests" },
+  assert.deepEqual(sandboxedDecision, { behavior: "allow", updatedInput: { command: "sleep 5; echo done" } });
+  assert.deepEqual(bashDecision, { behavior: "allow", updatedInput: { command: "npm test", description: "Run the tests", dangerouslyDisableSandbox: true },
     updatedPermissions: [{ ...rule, destination: "session" }] });
   assert.equal(writeDecision.behavior, "deny");
   assert.deepEqual(subagentDecision, { behavior: "deny", message: "The user declined this request." });
@@ -248,8 +254,7 @@ test("a repository task runs sandboxed commands without asking and explains what
   assert.deepEqual(decisions.map(({ behavior }) => behavior), ["allow", "allow", "deny", "allow"]);
   assert.equal(options.permissionMode, "acceptEdits");
   assert.equal(options.sandbox.autoAllowBashIfSandboxed, true);
-  assert.ok(options.sandbox.network.allowedDomains.includes("registry.npmjs.org"), "package registries need no approval");
-  assert.ok(options.sandbox.network.allowedDomains.includes("git.example.org"), "the repository's Git remote needs no approval");
+  assert.deepEqual(options.sandbox.network.allowedDomains, [], "write access does not open the network: every host asks");
   assert.ok(Array.isArray(options.sandbox.filesystem.allowWrite), "tool caches are writable in repository tasks");
   assert.equal(agent(agentId).messages.filter(({ commandApproval }) => commandApproval).length, 2);
 });
@@ -304,8 +309,50 @@ test("the first write to a Claude task's repository asks once, then the task wri
   await until(() => turns.length === 2 && agent(agentId).status === "done", "the second turn");
   assert.equal(turns[1].permissionMode, "acceptEdits", "later turns start with the repository writable");
   assert.equal(turns[1].sandbox.autoAllowBashIfSandboxed, true);
-  assert.ok(turns[1].sandbox.network.allowedDomains.includes("git.example.org"), "the granted repository's remote is reachable");
+  assert.deepEqual(turns[1].sandbox.network.allowedDomains, [], "the repository's remote still asks, separately from writing");
   assert.equal(turns[1].cwd, turns[0].cwd, "the working folder stays the same, so the Claude session resumes");
+});
+
+test("a host allowed for a Claude task stays reachable in later turns, without write access", async (t) => {
+  const decisions: any[] = [];
+  const turns: any[] = [];
+  const { runtime, agent } = await claudeWorkspace(t, [
+    async function* (io) {
+      const first = await io.nextUser();
+      turns.push(io.options);
+      const signal = new AbortController().signal;
+      decisions.push(await io.options.canUseTool("SandboxNetworkAccess", { host: "registry.npmjs.org" }, { signal, toolUseID: "n1" }));
+      decisions.push(await io.options.canUseTool("WebFetch", { url: "https://docs.example.com/guide", prompt: "Read" }, { signal, toolUseID: "f1" }));
+      yield result([first.uuid]);
+    },
+    async function* (io) {
+      const next = await io.nextUser();
+      turns.push(io.options);
+      yield result([next.uuid]);
+    },
+  ], {}, true);
+  const agentId = String(await runtime.command({ type: "createTask", name: "Look it up" }));
+  await runtime.command({ type: "send", agentId, text: "Check the package" });
+  const pending = () => agent(agentId).messages.filter(({ commandApproval }) => commandApproval?.status === "pending");
+  const network = await until(() => pending()[0], "the network request");
+  assert.equal(network.commandApproval?.network, "registry.npmjs.org");
+  assert.ok(network.commandApproval?.choices?.includes("approveForSession"), "a host can be allowed for the task");
+  assert.equal(network.commandApproval?.grantPaths, undefined, "allowing a host grants no folder");
+  await runtime.command({ type: "resolveCommandApproval", agentId, requestId: network.id, decision: "approveForSession" });
+  const fetch = await until(() => pending()[0], "the fetch");
+  assert.equal(fetch.commandApproval?.network, "docs.example.com");
+  await runtime.command({ type: "resolveCommandApproval", agentId, requestId: fetch.id, decision: "approveForSession" });
+  await until(() => agent(agentId).status === "done", "the first turn");
+  assert.deepEqual(decisions.map(({ behavior }) => behavior), ["allow", "allow"]);
+  assert.deepEqual(agent(agentId).grantedHosts, ["registry.npmjs.org", "docs.example.com"]);
+  assert.deepEqual(agent(agentId).directTask?.projectIds, [], "the task still writes nowhere");
+  assert.deepEqual(turns[0].sandbox.network.allowedDomains, []);
+
+  await runtime.command({ type: "send", agentId, text: "Again" });
+  await until(() => turns.length === 2 && agent(agentId).status === "done", "the second turn");
+  assert.deepEqual(turns[1].sandbox.network.allowedDomains, ["registry.npmjs.org", "docs.example.com"]);
+  assert.ok(turns[1].allowedTools.includes("WebFetch(domain:docs.example.com)"), "later fetches from the host skip asking");
+  assert.equal(turns[1].permissionMode, "default", "network access does not make the task writable");
 });
 
 test("a Claude agent gets a repository's instructions the first time a tool works in it", async (t) => {
@@ -455,6 +502,110 @@ test("background subagents keep the turn open so the task can ask and hear answe
   assert.equal(child().status, "done");
   assert.equal(agent(agentId).awaitingSubagents, undefined);
   assert.ok(agent(agentId).messages.some(({ text }) => text === "map-shell is ready for review."));
+});
+
+test("background shell commands keep the turn open, and a subagent stays working until its own command finishes", async (t) => {
+  let finishCommands!: () => void;
+  const commandsMayFinish = new Promise<void>((resolve) => { finishCommands = resolve; });
+  const shell = (taskId: string, toolUseId: string, parentTaskId?: string) =>
+    ({ type: "system", subtype: "task_started", task_id: taskId, tool_use_id: toolUseId, description: "sleep 5",
+      task_type: "local_bash", is_backgrounded: true, ...(parentTaskId ? { parent_task_id: parentTaskId } : {}) });
+  const shellDone = (taskId: string, toolUseId: string) => [
+    { type: "system", subtype: "task_updated", task_id: taskId, patch: { status: "completed" } },
+    { type: "system", subtype: "task_notification", task_id: taskId, tool_use_id: toolUseId, status: "completed", summary: "exit code 0" },
+  ];
+  const { runtime, agent } = await claudeWorkspace(t, [
+    async function* (io) {
+      const first = await io.nextUser();
+      yield backgroundAgent("tool-1", "Fetch example.com");
+      // The subagent and the parent each start a background command, as Claude Code makes them do for a plain sleep.
+      yield shell("bash-b", "tool-b", "task-tool-1");
+      yield shell("bash-p", "tool-p");
+      yield { type: "assistant", parent_tool_use_id: "tool-1", message: { id: "c1", content: [{ type: "text", text: "Started it." }] } };
+      yield agentDone("tool-1", "Started it.");
+      yield* reply("m1", "I'll report once both commands finish.");
+      yield result([first.uuid]);
+      yield { type: "system", subtype: "session_state_changed", state: "idle" };
+      await commandsMayFinish;
+      yield* shellDone("bash-p", "tool-p");
+      yield* shellDone("bash-b", "tool-b");
+      // The parent's own command resumes it, and it may end its response before Claude Code resumes the subagent.
+      yield* reply("m1b", "My command finished; B is still reporting.");
+      yield result([]);
+      yield { type: "system", subtype: "session_state_changed", state: "idle" };
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      // Claude Code resumes the subagent to read its command's output, then the parent.
+      yield backgroundAgent("tool-1", "Fetch example.com");
+      yield { type: "assistant", parent_tool_use_id: "tool-1", message: { id: "c2", content: [{ type: "text", text: "HTTP/2 200" }] } };
+      yield agentDone("tool-1", "HTTP/2 200");
+      yield* reply("m2", "A done; B got HTTP/2 200.");
+      yield result([]);
+    },
+  ], { wakeDelayMs: 60_000 });
+  const agentId = String(await runtime.command({ type: "createTask", name: "Shells" }));
+  await runtime.command({ type: "send", agentId, text: "Go" });
+  const child = () => runtime.snapshot().agents.find(({ parentId }) => parentId === agentId)!;
+  await until(() => agent(agentId).awaitingSubagents === 1, "the turn to wait for the commands");
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(agent(agentId).status, "working");
+  assert.equal(child().status, "working");
+
+  finishCommands();
+  await until(() => agent(agentId).status === "done", "the turn to end after the commands");
+  assert.equal(child().status, "done");
+  assert.ok(child().messages.some(({ text }) => text === "HTTP/2 200"));
+  assert.ok(agent(agentId).messages.some(({ text }) => text === "A done; B got HTTP/2 200."));
+});
+
+test("a failed background command, and one cut off when the turn ends, are reported in the chat", async (t) => {
+  const shell = (taskId: string, toolUseId: string, description: string, parentTaskId?: string) =>
+    ({ type: "system", subtype: "task_started", task_id: taskId, tool_use_id: toolUseId, description,
+      task_type: "local_bash", is_backgrounded: true, ...(parentTaskId ? { parent_task_id: parentTaskId } : {}) });
+  const { runtime, agent } = await claudeWorkspace(t, [
+    async function* (io) {
+      const first = await io.nextUser();
+      yield backgroundAgent("tool-1", "Fetch example.com");
+      yield shell("bash-b", "tool-b", "curl example.com", "task-tool-1");
+      yield shell("bash-p", "tool-p", "sleep 600");
+      yield { type: "system", subtype: "task_updated", task_id: "bash-b", patch: { status: "failed" } };
+      yield { type: "system", subtype: "task_notification", task_id: "bash-b", tool_use_id: "tool-b", status: "failed", summary: "exit code 6" };
+      yield agentDone("tool-1", "curl failed.");
+      // The turn fails while the parent's own command still runs, so closing the query stops it.
+      yield { type: "result", subtype: "error_during_execution", is_error: true, errors: ["Claude stopped."], user_message_uuids: [first.uuid],
+        usage: { input_tokens: 1, output_tokens: 1 } };
+    },
+  ], { wakeDelayMs: 60_000 });
+  const agentId = String(await runtime.command({ type: "createTask", name: "Failing shells" }));
+  await runtime.command({ type: "send", agentId, text: "Go" });
+  await until(() => agent(agentId).status === "error", "the failed turn");
+  const child = runtime.snapshot().agents.find(({ parentId }) => parentId === agentId)!;
+  const childNotice = child.messages.find(({ role, kind }) => role === "system" && kind === "warning");
+  assert.match(childNotice?.text ?? "", /The background command "curl example.com" failed\./, "the subagent's chat names its failed command");
+  const notice = agent(agentId).messages.find(({ role, kind, text }) => role === "system" && kind === "warning" && /still running/.test(text));
+  assert.match(notice?.text ?? "", /"sleep 600"/, "the task's chat names the command the turn's end stopped");
+});
+
+test("a background command still running after the agent's reply ends the turn after the time limit", async (t) => {
+  const { runtime, agent } = await claudeWorkspace(t, [
+    async function* (io) {
+      const first = await io.nextUser();
+      yield { type: "system", subtype: "task_started", task_id: "bash-dev", tool_use_id: "tool-dev", description: "npm run dev",
+        task_type: "local_bash", is_backgrounded: true };
+      yield* reply("m1", "The dev server is running.");
+      yield result([first.uuid]);
+      yield { type: "system", subtype: "session_state_changed", state: "idle" };
+      // A dev server never finishes.
+      await new Promise(() => {});
+    },
+  ], { wakeDelayMs: 60_000, backgroundLimitMs: 80 });
+  const agentId = String(await runtime.command({ type: "createTask", name: "Dev server" }));
+  await runtime.command({ type: "send", agentId, text: "Start the dev server" });
+  await until(() => agent(agentId).awaitingCommands === 1, "the turn to wait for the command");
+  assert.equal(agent(agentId).status, "working");
+  await until(() => agent(agentId).status === "done", "the time limit to end the turn");
+  assert.equal(agent(agentId).awaitingCommands, undefined);
+  const notice = agent(agentId).messages.find(({ role, kind }) => role === "system" && kind === "warning");
+  assert.match(notice?.text ?? "", /still running 0 minutes after the agent's last reply.*"npm run dev"/);
 });
 
 test("a task left idle after its last background subagent is prompted to continue", async (t) => {

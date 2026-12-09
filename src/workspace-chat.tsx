@@ -1,9 +1,9 @@
 import { OrbitSpinner } from "./workspace-orbit-spinner.tsx";
-import { needsUserInput } from "./workspace-status.ts";
+import { needsUserInput, waitingText } from "./workspace-status.ts";
 import { agentAppearance } from "./workspace-agent-appearance.ts";
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent, PointerEvent, ReactNode } from "react";
-import { LuArrowUp, LuEllipsis, LuPencil, LuSquare, LuTrash2 } from "react-icons/lu";
+import { LuArrowUp, LuCornerDownRight, LuEllipsis, LuPencil, LuSquare, LuTrash2 } from "react-icons/lu";
 import { CopyButton } from "./copy-button.tsx";
 import { ChatMarkdown, InlineCodeCopy } from "./workspace-markdown.tsx";
 import { useComposerAssist } from "./workspace-composer.tsx";
@@ -35,15 +35,20 @@ type ChatProps = {
   onEditMessage?: (messageId: string, text: string) => Promise<void>;
   /** Removes a message that is still waiting in the queue. */
   onDeleteQueuedMessage?: (messageId: string) => Promise<void>;
+  /** Sends a queued message into the running turn now instead of after it. */
+  onSteerQueuedMessage?: (messageId: string) => Promise<void>;
   onCancel?: () => Promise<void>;
   onResolveCommandApproval?: ResolveCommandApproval;
   /** Clears a pending product question by hand. */
   onResolveProductQuestion?: (questionId: string) => Promise<void>;
   onResumeQueue?: () => Promise<void>;
-  onClose: () => void;
+  /** Closes the conversation; without it the header has no close button. */
+  onClose?: () => void;
   onOpenAgent?: (id: string) => void;
   onRename?: (name: string) => Promise<void>;
   onLifecycle?: (action: "archive" | "restore" | "delete") => void;
+  /** Menu wording for archive and delete, when this chat is not an ordinary task, such as the orchestrator. */
+  lifecycleLabels?: { archive: string; delete: string };
   /** Extra header controls shown before More actions. */
   headerActions?: ReactNode;
   disabled?: boolean;
@@ -95,7 +100,8 @@ function isBlankReply(message: WorkspaceMessage) {
 }
 
 function approvalWarning(approval: PermissionApproval) {
-  const folders = approval.grantPaths?.length ? ", and later turns of this task can write the folders listed under Allow for this task" : "";
+  const folders = approval.grantPaths?.length ? ", and later turns of this task can write the folders listed under Allow for this task"
+    : approval.network ? `, and later turns of this task can reach ${approval.network === "Network access" ? "the network" : approval.network}` : "";
   const session = approval.choices?.includes("approveForSession")
     ? ` Allow for this task also covers similar requests until Orchestra restarts${folders}.` : "";
   if (approval.kind === "fileChange") return "Approving lets the agent apply these file changes outside its current write access." + session;
@@ -185,9 +191,9 @@ function laterReply(messages: WorkspaceMessage[], request: WorkspaceMessage) {
 // Snapshots replace every message object, so unchanged text skips Markdown parsing, which is slow for long pastes.
 const MessageMarkdown = memo(ChatMarkdown);
 
-function MessageActions({ message, onRetry, retrying, retryDisabled, onEdit, editDisabledReason, onDelete }: {
+function MessageActions({ message, onRetry, retrying, retryDisabled, onEdit, editDisabledReason, onDelete, onSteer, steering }: {
   message: WorkspaceMessage; onRetry?: () => void; retrying?: boolean; retryDisabled?: boolean;
-  onEdit?: () => void; editDisabledReason?: string; onDelete?: () => void;
+  onEdit?: () => void; editDisabledReason?: string; onDelete?: () => void; onSteer?: () => void; steering?: boolean;
 }) {
   const time = message.createdAt === undefined ? undefined : new Date(message.createdAt);
   const editLabel = editDisabledReason ?? "Edit message";
@@ -200,6 +206,10 @@ function MessageActions({ message, onRetry, retrying, retryDisabled, onEdit, edi
       {onEdit && <button type="button" className="chat-icon-button" aria-label={editLabel} title={editLabel}
         aria-disabled={Boolean(editDisabledReason)} onClick={() => { if (!editDisabledReason) onEdit(); }}>
         <LuPencil aria-hidden="true" />
+      </button>}
+      {onSteer && <button type="button" className="chat-icon-button" aria-label="Send now into the current turn"
+        title="Send now into the current turn" disabled={steering} onClick={onSteer}>
+        <LuCornerDownRight aria-hidden="true" />
       </button>}
       {onDelete && <button type="button" className="chat-icon-button" aria-label="Delete queued message" title="Delete queued message"
         onClick={onDelete}>
@@ -260,8 +270,8 @@ function MessageEditor({ value, saving, error, onChange, onSave, onCancel, onErr
 }
 
 function Conversation({
-  agent, projectLabel, draft: initialDraft, composerHeight, onComposerHeightChange, onDraftInput, onDraftChange, onDraftRestore, onSend, onSteer, onEditMessage, onDeleteQueuedMessage, onCancel, onResumeQueue, onClose,
-  disabled, disabledReason, providerNotice, focusMessageId, focusRequest, onOpenAgent, onLifecycle, onRename, onResolveCommandApproval, onResolveProductQuestion, modelPicker, headerActions,
+  agent, projectLabel, draft: initialDraft, composerHeight, onComposerHeightChange, onDraftInput, onDraftChange, onDraftRestore, onSend, onSteer, onEditMessage, onDeleteQueuedMessage, onSteerQueuedMessage, onCancel, onResumeQueue, onClose,
+  disabled, disabledReason, providerNotice, focusMessageId, focusRequest, onOpenAgent, onLifecycle, lifecycleLabels, onRename, onResolveCommandApproval, onResolveProductQuestion, modelPicker, headerActions,
 }: ChatProps) {
   const transcript = useRef<HTMLDivElement>(null);
   const actions = useRef<HTMLDivElement>(null);
@@ -670,6 +680,21 @@ function Conversation({
     }
   }, [onDeleteQueuedMessage]);
 
+  const [steeringQueued, setSteeringQueued] = useState<string>();
+  const steerQueued = useCallback(async (messageId: string) => {
+    if (!onSteerQueuedMessage) return;
+    setSteeringQueued(messageId);
+    setError("");
+    try {
+      await onSteerQueuedMessage(messageId);
+      pinToBottom.current = true;
+    } catch (failure) {
+      if (mounted.current) setError(failure instanceof Error ? failure.message : "The queued message could not steer the current turn.");
+    } finally {
+      if (mounted.current) setSteeringQueued(undefined);
+    }
+  }, [onSteerQueuedMessage]);
+
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!showWorkingIndicator) void send(onSend);
@@ -775,11 +800,15 @@ function Conversation({
                 onEdit={onEditMessage && !blocked && !editing && message.role === "user" && (message.turnId || message.state === "queued")
                   ? () => setEditing({ id: message.id, text: message.text }) : undefined}
                 onDelete={onDeleteQueuedMessage && !blocked && message.role === "user" && message.state === "queued"
-                  ? () => void deleteQueued(message.id) : undefined} />
+                  ? () => void deleteQueued(message.id) : undefined}
+                onSteer={onSteerQueuedMessage && !blocked && agent.canSteer && editing?.id !== message.id && message.role === "user" &&
+                  message.state === "queued" ? () => void steerQueued(message.id) : undefined}
+                steering={steeringQueued !== undefined} />
             </article>
           );
         }), [retry, retryDisabled, retryId, retrying, agent.id, agent.messages, archived, blocked, hiddenMessages, onResolveCommandApproval, onResolveProductQuestion, resolveQuestion, resolvingQuestion,
-          editing, editDisabledReason, onEditMessage, saveEdit, deleteQueued, onDeleteQueuedMessage]);
+          editing, editDisabledReason, onEditMessage, saveEdit, deleteQueued, onDeleteQueuedMessage,
+          agent.canSteer, steerQueued, steeringQueued, onSteerQueuedMessage]);
 
   const headerStatus = archived ? "Archived" : agent.lifecycleBusy ? "Updating…" : statusLabels[agent.status];
   const headerTone = archived || agent.lifecycleBusy ? "idle" : agent.status;
@@ -837,18 +866,18 @@ function Conversation({
               <button type="button" disabled={agent.lifecycleBusy} onClick={() => {
                 setActionsOpen(false);
                 onLifecycle(archived ? "restore" : "archive");
-              }}>{archived ? "Restore" : "Archive task"}</button>
+              }}>{archived ? "Restore" : lifecycleLabels?.archive ?? "Archive task"}</button>
               <button type="button" disabled={agent.lifecycleBusy} onClick={() => {
                 setActionsOpen(false);
                 onLifecycle("delete");
-              }}>Delete permanently…</button>
+              }}>{lifecycleLabels?.delete ?? "Delete permanently…"}</button>
             </>}
           </div>
         </div>
-        <button className="chat-icon-button" type="button" onClick={onClose}
+        {onClose && <button className="chat-icon-button" type="button" onClick={onClose}
           aria-label="Close conversation" title="Close conversation">
           <span aria-hidden="true">×</span>
-        </button>
+        </button>}
       </header>
       {agent.nativeChild && <div className="chat-native-child">
         <span>Read-only subagent transcript.</span>
@@ -883,10 +912,10 @@ function Conversation({
       <form id={composerId} ref={composer} className="chat-composer" style={{ height: composerHeight }} onSubmit={submit}>
         {agent.queueDepth > 0 || showWorkingIndicator ? (
           <div className="chat-queue" aria-live="polite">
-            {showWorkingIndicator && <OrbitSpinner />}
+            {showWorkingIndicator && headerTone !== "attention" && headerTone !== "error" && <OrbitSpinner />}
             {agent.queueDepth > 0 ? `${agent.queueDepth} queued${agent.queuePaused ? " · paused" : ""}`
               : agent.reconnecting ? (/^reconnecting/i.test(agent.reconnecting) ? agent.reconnecting : `Reconnecting… ${agent.reconnecting}`)
-              : agent.awaitingSubagents ? `Waiting for ${agent.awaitingSubagents} subagent${agent.awaitingSubagents === 1 ? "" : "s"} — your messages reach the agent now.`
+              : waitingText(agent) ? `${waitingText(agent)} — your messages reach the agent now.`
               : steerAction ? "Agent is working — sending will steer the current turn." : "Agent is working — new messages will queue."}
             {agent.queuePaused && onResumeQueue && <button className="chat-steer" type="button"
               disabled={blocked || resumingQueue} onClick={() => void resumeQueue()}>Resume queue</button>}

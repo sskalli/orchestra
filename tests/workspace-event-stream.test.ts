@@ -27,7 +27,6 @@ function setup() {
   const network = new EventTarget();
   const stop = watchEventStream({
     onSnapshot: (data) => snapshots.push(data),
-    onSignal: () => {},
     onConnected: (value) => connected.push(value),
   }, {
     open: () => { const stream = new FakeStream(); streams.push(stream); return stream; },

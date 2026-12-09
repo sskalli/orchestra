@@ -25,7 +25,7 @@ export async function send(command: WorkspaceCommand) {
   await sendRequest(command);
 }
 
-export async function createTask(name: string, choice: { model?: string | null; effort?: string | null } = {}) {
+export async function createTask(name: string, choice: { model?: string | null; effort?: string | null; orchestrator?: boolean } = {}) {
   const response = await sendRequest({ type: "createTask", name, ...choice });
   const result = await response.json().catch(() => { throw new UnknownCommandOutcome(); });
   if (typeof result?.agentId !== "string") throw new UnknownCommandOutcome();

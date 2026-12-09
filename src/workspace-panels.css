@@ -1,0 +1,118 @@
+/* Three-panel workspace: orchestrator | sessions | conversation. Widths come from the layout's grid columns. */
+.sw-app {
+  --panel-rail-width: 44px;
+  --panel-compact-chat: clamp(300px, 26vw, 400px);
+  --panel-compact-list: clamp(320px, 28vw, 440px);
+  /* Status colors, as in the chat header. */
+  --status-working: #7fd4ff;
+  --status-attention: #efcd43;
+  --status-done: #8be384;
+  --status-error: #ff7773;
+  --status-notice: #85b6ff;
+  --status-idle: var(--text-muted);
+}
+/* The panels fill everything below the top bar, edge to edge, separated by a divider line. */
+.sw-body {
+  flex: 1; min-height: 0;
+  display: grid; background: var(--panel-bg);
+  transition: grid-template-columns 200ms cubic-bezier(.2, .75, .3, 1);
+}
+
+.sw-panel {
+  position: relative; min-width: 0; min-height: 0; overflow: hidden;
+  display: flex; flex-direction: column;
+  background: var(--panel-bg);
+}
+.sw-panel + .sw-panel { border-left: 1px solid var(--panel-border); }
+.sw-panel[data-size="hidden"] { border: 0; }
+
+/* The divider on a panel's left edge can be dragged when it borders a compact panel. */
+.sw-panel-resize {
+  position: absolute; z-index: 5; top: 0; bottom: 0; left: 0; width: 7px;
+  cursor: col-resize; touch-action: none;
+}
+.sw-panel-resize::after {
+  content: ""; position: absolute; top: 0; bottom: 0; left: -1px; width: 2px; background: transparent;
+  transition: background 120ms;
+}
+.sw-panel-resize:hover::after, .sw-panel-resize:focus-visible::after, .is-resizing .sw-panel-resize:active::after { background: #c7cbd1; }
+.sw-panel-resize:focus-visible { outline: none; }
+.sw-body.is-resizing { transition: none; user-select: none; cursor: col-resize; }
+.sw-panel-content { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
+/* Folded panels keep their contents laid out, behind the rail, so scroll positions survive. */
+.sw-panel:is([data-size="rail"], [data-size="hidden"]) .sw-panel-content { visibility: hidden; min-width: 300px; }
+.sw-panel-content > * { flex: 1; min-height: 0; }
+.sw-panel-content > [hidden] { display: none; }
+
+.sw-panel-rail {
+  position: absolute; inset: 0; z-index: 3;
+  display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 12px 0;
+  border: 0; background: var(--panel-header-bg); color: var(--text-secondary); cursor: pointer;
+}
+.sw-panel-rail:hover { background: var(--sw-control-hover); color: var(--text-primary); }
+.sw-panel-rail:focus-visible { outline: 1px solid var(--control-highlight); outline-offset: -3px; }
+.sw-panel-rail-icon > svg { width: 17px; height: 17px; display: block; }
+.sw-panel-rail-label {
+  writing-mode: vertical-rl; font-size: 11px; letter-spacing: .07em; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; max-height: 60%;
+}
+.sw-panel-rail-badge {
+  min-width: 16px; padding: 0 4px; border-radius: 8px; font-size: 10px; line-height: 16px; text-align: center;
+  background: #2b3036; color: var(--text-primary);
+}
+.sw-panel-rail-badge[data-tone="attention"] { background: #4a4220; color: var(--status-attention); }
+.sw-panel-rail-badge[data-tone="error"] { background: #4a2526; color: var(--status-error); }
+.sw-panel-rail-badge[data-tone="working"] { color: var(--status-working); }
+/* The open conversation's status, coloured as in the session list. */
+.sw-panel-rail-dot {
+  --dot: var(--status-idle);
+  width: 9px; height: 9px; border-radius: 50%; background: var(--dot);
+  box-shadow: 0 0 6px 1px color-mix(in srgb, var(--dot) 40%, transparent);
+}
+.sw-panel-rail-dot[data-status="working"] { --dot: var(--status-working); }
+.sw-panel-rail-dot[data-status="attention"] { --dot: var(--status-attention); }
+.sw-panel-rail-dot[data-status="error"] { --dot: var(--status-error); }
+.sw-panel-rail-dot[data-status="done"] { --dot: var(--status-done); }
+.sw-panel-rail-dot[data-status="notice"] { --dot: var(--status-notice); }
+
+.sw-panel-controls { display: flex; gap: 2px; flex: none; }
+.sw-panel-header { gap: 8px; }
+.sw-panel-count { color: var(--text-muted); font-weight: 400; margin-left: 4px; }
+
+.sw-panel-empty {
+  flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px;
+  padding: 24px; color: var(--text-secondary); text-align: center; font-size: 12px;
+}
+.sw-panel-empty > svg { width: 28px; height: 28px; color: var(--text-muted); margin-bottom: 6px; }
+.sw-panel-empty p { margin: 0; max-width: 34ch; line-height: 1.5; }
+.sw-panel-empty strong { color: var(--text-primary); font-weight: 500; }
+
+.sw-conversation { display: flex; flex-direction: column; min-height: 0; }
+.sw-conversation > * { flex: 1; min-height: 0; }
+.sw-panel--conversation[data-diff-layout="floating"] .sw-conversation { padding-right: var(--diff-width); }
+
+.sw-sessions { position: relative; display: flex; flex-direction: column; min-height: 0; background: var(--panel-bg); }
+
+.sw-view-switch { display: flex; padding: 2px; gap: 2px; border: 1px solid var(--sw-line); border-radius: 7px; flex: none; }
+.sw-view-switch button {
+  display: flex; align-items: center; gap: 5px; padding: 3px 7px; border: 0; border-radius: 5px;
+  background: none; color: var(--text-secondary); font-size: 11px; cursor: pointer;
+}
+.sw-view-switch button > svg { width: 13px; height: 13px; }
+.sw-view-switch button[aria-pressed="true"] { background: var(--inbox-row-selected); color: var(--text-primary); }
+.sw-view-switch button:not([aria-pressed="true"]):hover { background: var(--sw-control-hover); color: var(--text-primary); }
+
+.sw-panel-tabs { display: flex; gap: 2px; padding: 6px 8px; border-bottom: 1px solid var(--sw-line); background: var(--sw-inset); }
+.sw-panel-tabs button {
+  flex: 1; display: flex; align-items: center; justify-content: center; gap: 6px;
+  padding: 6px; border: 0; border-radius: 6px; background: none; color: var(--text-secondary); font-size: 11px; cursor: pointer;
+}
+.sw-panel-tabs button[aria-current="page"] { background: var(--inbox-row-selected); color: var(--text-primary); }
+
+.sw-visually-hidden {
+  position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sw-body { transition: none; }
+}

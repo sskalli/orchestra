@@ -1,32 +1,23 @@
-/* Changes panel: floats right of the chat and pushes it left, or becomes a tab over the chat dock when space is short. */
-.sw-body {
+/* Changes panel: sits beside the chat inside the conversation panel, or becomes a tab over it when space is short. */
+.sw-panel--conversation {
   --diff-width: var(--diff-size, 380px);
   --diff-add-bg: #263d2d;
   --diff-del-bg: #482729;
   --diff-add-text: #68ca84;
   --diff-del-text: #ec7474;
 }
-.sw-body.is-agent-open[data-diff-layout="floating"] {
-  /* The chat narrows while the panel is open beside it and returns to its own width afterwards. */
-  --right-width: var(--diff-chat-width);
-  --map-right-inset: calc(var(--right-width) + var(--panel-gap) + var(--diff-width) + 2 * var(--window-inset));
-}
-.sw-body.is-agent-open[data-diff-layout="floating"] .sw-right {
-  right: calc(var(--window-inset) + var(--diff-width) + var(--panel-gap));
-}
 
 .sw-diff {
   position: absolute; z-index: 6; overflow: hidden;
-  top: var(--window-inset); bottom: var(--window-inset);
-  background: var(--panel-bg); border: 1px solid var(--floating-frame); border-radius: 8px;
-  box-shadow: 0 12px 36px #04070c80;
+  top: 0; bottom: 0;
+  /* Flush with the panel like the other panels: beside the chat it has only the shared divider on its left. */
+  background: var(--panel-bg);
   font-family: "Orchestra Terminal", "IBM Plex Mono", ui-monospace, monospace;
   font-size: 11px; color: var(--text-primary);
 }
 .sw-diff[hidden] { display: none; }
-.sw-diff[data-layout="floating"] { right: var(--window-inset); width: var(--diff-width); }
-.sw-diff[data-layout="tabs"] { right: var(--window-inset); width: var(--right-width); }
-.sw-diff[data-layout="overlay"] { left: var(--window-inset); right: var(--window-inset); z-index: 9; }
+.sw-diff[data-layout="floating"] { right: 0; width: var(--diff-width); border-left: 1px solid var(--panel-border); }
+.sw-diff[data-layout="tabs"], .sw-diff[data-layout="overlay"] { left: 0; right: 0; }
 .sw-diff-inner { height: 100%; display: flex; flex-direction: column; min-height: 0; }
 .sw-diff-content { display: flex; flex: 1; flex-direction: column; min-height: 0; }
 .sw-diff-content[hidden] { display: none; }
@@ -116,6 +107,5 @@
 .sw-diff-hunk { padding: 2px 12px; color: #8fa9c4; background: #18222c; flex: 1; white-space: pre; }
 
 @media (max-width: 650px) {
-  .sw-diff[data-layout="overlay"] { top: var(--window-inset); bottom: var(--window-inset); }
   .sw-diff-header { padding-left: 12px; }
 }

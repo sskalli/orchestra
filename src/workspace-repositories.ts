@@ -95,6 +95,17 @@ export function commandPaths(command: unknown, cwd?: unknown): string[] {
   return paths;
 }
 
+/** The absolute folders a shell command changes into, with `cd <folder>` or `git -C <folder>`, so a grant follows the work. */
+export function commandFolders(command: unknown): string[] {
+  if (typeof command !== "string") return [];
+  const folders: string[] = [];
+  for (const match of command.matchAll(/(?:^|[;&|(]\s*|\s)(?:cd|pushd|git\s+-C)\s+(["']?)((?:\/|~\/)[^\s"'`;|&<>()]*)\1/g)) {
+    const folder = match[2].startsWith("~/") ? join(homedir(), match[2].slice(2)) : match[2];
+    if (!folders.includes(folder)) folders.push(folder);
+  }
+  return folders;
+}
+
 /** The existing instruction files of the repositories these paths are in, from each repository's root down to the path. */
 export function instructionFiles(repositories: readonly WorkspaceRepository[], paths: readonly string[]) {
   const files: { repository: WorkspaceRepository; file: string }[] = [];

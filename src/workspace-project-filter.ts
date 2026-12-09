@@ -1,4 +1,4 @@
-/** Which projects the map shows: every task ("workspace"), or only tasks linked to the listed projects. */
+/** Which projects the session list shows: every task ("workspace"), or only tasks linked to the listed projects. */
 export type ProjectFilter = { mode: "workspace" } | { mode: "projects"; projectIds: string[] };
 
 type FilterableAgent = { id: string; parentId?: string; projectId?: string; directTask?: { projectIds: string[] } };
