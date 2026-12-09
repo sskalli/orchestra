@@ -247,9 +247,11 @@ const listSessionsTool = {
 };
 const readSessionTool = {
   type: "function", deferLoading: false, name: "read_session",
-  description: "Read a session's latest messages and anything it is waiting on the user for.",
+  description: "Read a session's status, anything it is waiting on the user for, and its messages since you last read it " +
+    "(the latest ones on a first read). Messages you already read are left out unless you pass all.",
   inputSchema: { type: "object", properties: { sessionId: sessionIdSchema,
-    messages: { type: "integer", minimum: 1, maximum: 30, description: "How many recent messages to return; 8 by default." } },
+    messages: { type: "integer", minimum: 1, maximum: 30, description: "At most this many messages, the most recent; 8 by default." },
+    all: { type: "boolean", description: "Return the latest messages even if you read them before." } },
     required: ["sessionId"], additionalProperties: false },
 };
 const startSessionTool = {
@@ -265,7 +267,7 @@ const messageSessionTool = {
     required: ["sessionId", "message"], additionalProperties: false },
 };
 const orchestratorTools = [listSessionsTool, readSessionTool, startSessionTool, messageSessionTool];
-const orchestratorInstructions = " You are this workspace's orchestrator chat. Besides your own work, you can coordinate the user's other sessions: " +
+const orchestratorInstructions = "You are this workspace's orchestrator chat. Besides your own work, you can coordinate the user's other sessions: " +
   "list_sessions shows them, read_session reads one, start_session starts a new one for a separate piece of work, and message_session sends one a message. " +
   "Messages you send are marked as coming from the orchestrator. Questions and permission requests from sessions are the user's to answer: " +
   "tell the user what is waiting and where, and never answer them yourself unless the user gave you the answer. " +
@@ -403,6 +405,11 @@ export class WorkspaceRuntime {
   private limitTurnId?: string;
   private readonly sessions = new Map<string, AgentSession>();
   private readonly threadSessions = new Map<string, AgentSession>();
+  /**
+   * The messages each orchestrator chat has read from each session, by orchestrator ID, then session ID, then message ID,
+   * with the text it read, so a later read returns only messages that are new or changed.
+   */
+  private readonly orchestratorReads = new Map<string, Map<string, Map<string, string>>>();
   private readonly listeners = new Set<(snapshot: WorkspaceSnapshot) => void>();
   private server?: ProviderServer;
   private readonly engine: WorkspaceProvider;
@@ -859,6 +866,8 @@ export class WorkspaceRuntime {
     const removed = new Set(messages.splice(index).map(({ id }) => id));
     // The rewound conversation may have lost repository instructions sent after that point; send them again when needed.
     delete session.instructionsSent;
+    // It may also have lost what an orchestrator read from other sessions, so its next reads return their latest messages.
+    this.orchestratorReads.delete(session.agent.id);
     // A question whose answer was removed is open again; the edited message may answer it.
     for (const entry of messages) {
       if (entry.productQuestion?.status === "answered" && removed.has(entry.productQuestion.answerMessageId)) {
@@ -1123,6 +1132,7 @@ export class WorkspaceRuntime {
           for (const { entry, agent } of previous) Object.assign(entry.agent, agent);
           throw new Error("Archiving could not be saved. The task remains visible; resolve the storage failure before trying again.");
         }
+        this.forgetOrchestratorReads(affected);
       } else if (command.type === "delete") {
         const ids = new Set(affected.map((entry) => entry.agent.id));
         const previousAgents = [...this.state.agents];
@@ -1142,6 +1152,7 @@ export class WorkspaceRuntime {
           throw new Error("Deletion could not be saved. The conversations were kept; resolve the storage failure before trying again.");
         }
         this.trackUsage((usage) => usage.removeAgents([...ids]));
+        this.forgetOrchestratorReads(affected);
         for (const entry of affected) {
           for (const projectId of entry.agent.directTask?.projectIds ?? []) {
             const path = this.repositoryPath(projectId);
@@ -1456,6 +1467,14 @@ export class WorkspaceRuntime {
     return session;
   }
 
+  /** Drops what orchestrator chats read from archived or deleted sessions, and what archived or deleted orchestrators read. */
+  private forgetOrchestratorReads(sessions: AgentSession[]) {
+    for (const { agent } of sessions) {
+      this.orchestratorReads.delete(agent.id);
+      for (const reads of this.orchestratorReads.values()) reads.delete(agent.id);
+    }
+  }
+
   private sessionSummary(session: AgentSession) {
     const { agent } = session;
     const children = this.subtree(session).filter((entry) => entry !== session);
@@ -1472,7 +1491,7 @@ export class WorkspaceRuntime {
     };
   }
 
-  private async orchestratorTool(tool: string, args: Record<string, unknown> | undefined) {
+  private async orchestratorTool(orchestrator: AgentSession, tool: string, args: Record<string, unknown> | undefined) {
     if (tool === listSessionsTool.name) {
       const sessions = [...this.sessions.values()].filter((entry) => entry.agent.directTask && !entry.agent.orchestrator && this.isActive(entry));
       return JSON.stringify({ sessions: sessions.map((entry) => this.sessionSummary(entry)) });
@@ -1480,14 +1499,25 @@ export class WorkspaceRuntime {
     if (tool === readSessionTool.name) {
       const session = this.coordinatedSession(args?.sessionId);
       const count = typeof args?.messages === "number" && Number.isInteger(args.messages) ? Math.max(1, Math.min(30, args.messages)) : 8;
-      const messages = session.agent.messages.filter(({ text }) => text.trim()).slice(-count).map((entry) => ({
+      const visible = session.agent.messages.filter(({ text }) => text.trim());
+      // Only what this orchestrator chat has not read: new messages, and ones that changed since, such as a reply that
+      // was still streaming. Messages move (a queued message goes to the end when it starts), so each one is checked.
+      const reads = this.orchestratorReads.get(orchestrator.agent.id) ?? new Map<string, Map<string, string>>();
+      this.orchestratorReads.set(orchestrator.agent.id, reads);
+      const seen = args?.all === true ? undefined : reads.get(session.agent.id);
+      const unread = seen ? visible.filter(({ id, text }) => seen.get(id) !== text) : visible;
+      const shown = unread.slice(-count);
+      reads.set(session.agent.id, new Map(visible.map(({ id, text }) => [id, text])));
+      const messages = shown.map((entry) => ({
         role: entry.role, text: shorten(entry.text.trim(), 1500),
         ...(entry.productQuestion?.status === "pending" ? { pendingQuestion: true } : {}),
         ...(entry.commandApproval?.status === "pending" ? { pendingApproval: true } : {}),
-        ...(entry.state === "queued" ? { queued: true } : {}),
+        ...(entry.state === "queued" || entry.state === "streaming" ? { [entry.state]: true } : {}),
         ...(entry.createdAt ? { at: new Date(entry.createdAt).toISOString() } : {}),
       }));
-      return JSON.stringify({ ...this.sessionSummary(session), messages });
+      return JSON.stringify({ ...this.sessionSummary(session), messages,
+        ...(seen && !unread.length ? { note: "No new messages since your last read. Pass all to read the latest ones again." } : {}),
+        ...(unread.length > shown.length ? { olderUnreadMessages: unread.length - shown.length } : {}) });
     }
     const text = typeof args?.message === "string" ? args.message.trim() : "";
     if (!text) throw new Error("Provide the message to send.");
@@ -1507,6 +1537,19 @@ export class WorkspaceRuntime {
   }
 
   private instructions(session: AgentSession) {
+    // The orchestrator mostly coordinates, so it gets the essentials of task work, not the full rules, on every turn.
+    if (session.agent.orchestrator) {
+      return orchestratorInstructions +
+        ` You can read every workspace folder: ${JSON.stringify(this.projects)}. Your working folder is ${JSON.stringify(this.sessionCwd(session))}. ` +
+        "When you do work yourself: follow a repository's AGENTS.md or CLAUDE.md, the user is asked once before you first write a repository, " +
+        "make code changes on a new branch in a worktree under <repository>/.worktrees/<short-name> (add .worktrees/ to .git/info/exclude if it is not ignored) " +
+        "and commit there, and do not push or open pull requests unless asked. " +
+        "Request access you lack through the normal approval flow, from this task rather than a subagent, instead of stopping at a sandbox error; " +
+        "to write outside the workspace repositories, ask for the whole folder once rather than for each file. " +
+        "Use raise_product_decision if the user must choose, then end the turn. When orchestra_pending_questions is supplied, " +
+        "resolve a question with the tool it indicates only if the user's reply answers it; if a user message answers or sets aside a question you raised, " +
+        "call resolve_product_question. Never ask the user to type a trigger phrase. Report results and blockers concisely.";
+    }
     return "Work directly with the user in this task. " +
       `You can read every folder of this workspace: ${JSON.stringify(this.projects)}. ` +
       `Your working folder is ${JSON.stringify(this.sessionCwd(session))}. Change to a repository before working in it. ` +
@@ -1526,8 +1569,7 @@ export class WorkspaceRuntime {
       "Request the access you need through the normal approval flow, with a one-sentence reason. To write outside the workspace repositories, request a permission for the whole folder " +
       "you need rather than for each file or command: the user can allow a folder once for the rest of the task. " +
       "The user approves or declines each request in the workspace. Make these requests from this task rather than a subagent. " +
-      "Follow the repository instructions. Run the relevant checks for your changes and report the results and any blockers concisely." +
-      (session.agent.orchestrator ? orchestratorInstructions : "");
+      "Follow the repository instructions. Run the relevant checks for your changes and report the results and any blockers concisely.";
   }
 
   private selectModelSettings(): ModelSettings {
@@ -2620,7 +2662,7 @@ export class WorkspaceRuntime {
         return;
       }
       const result = session.agent.orchestrator && typeof params.tool === "string"
-        ? await this.orchestratorTool(params.tool, params.arguments) : undefined;
+        ? await this.orchestratorTool(session, params.tool, params.arguments) : undefined;
       if (result !== undefined) {
         reply(true, result);
         return;

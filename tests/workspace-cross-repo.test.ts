@@ -66,6 +66,7 @@ function providerFixture(runtime: WorkspaceRuntime) {
       if (method === "thread/start") return { thread: { id: `thread-${++sequence}` }, modelProvider: "openai" };
       if (method === "turn/start") return { turn: { id: `turn-${++sequence}`, status: "inProgress" } };
       if (method === "turn/steer") return {};
+      if (method === "thread/revert") return {};
       throw new Error(`Unexpected fixture RPC ${method}`);
     },
     reply: (id: string, value: any) => replies.set(id, value),
@@ -169,6 +170,42 @@ test("the orchestrator lists, reads, starts and messages other sessions, and nev
   const read = JSON.parse((await call(orchestrator, "read_session", { sessionId: worker, messages: 2 })).text);
   assert.deepEqual(read.messages.map(({ role }: { role: string }) => role), ["user", "system"]);
   assert.equal(read.messages[1].pendingQuestion, true);
+  assert.match(starts[1].params.developerInstructions, /^You are this workspace's orchestrator chat/);
+  assert.ok(starts[1].params.developerInstructions.length < starts[0].params.developerInstructions.length,
+    "the orchestrator gets shorter instructions than a working session");
+
+  // A later read returns only what changed since the last one.
+  const again = JSON.parse((await call(orchestrator, "read_session", { sessionId: worker })).text);
+  assert.deepEqual(again.messages, []);
+  assert.match(again.note, /No new messages/);
+  assert.deepEqual(again.waitingForUser, ["question"], "the status is always current");
+  const reply = { id: "r1", role: "agent", text: "Looking", state: "streaming", createdAt: Date.now() };
+  workerSession.agent.messages.push(reply);
+  const streamed = JSON.parse((await call(orchestrator, "read_session", { sessionId: worker })).text);
+  assert.deepEqual(streamed.messages.map(({ text, streaming }: { text: string; streaming?: boolean }) => [text, streaming]), [["Looking", true]]);
+  reply.text = "Looking at the API. Done.";
+  delete (reply as { state?: string }).state;
+  const grown = JSON.parse((await call(orchestrator, "read_session", { sessionId: worker })).text);
+  assert.deepEqual(grown.messages.map(({ text }: { text: string }) => text), ["Looking at the API. Done."], "a reply that grew is read again");
+  const all = JSON.parse((await call(orchestrator, "read_session", { sessionId: worker, all: true, messages: 3 })).text);
+  assert.equal(all.messages.length, 3, "all reads the latest messages again");
+
+  // Messages move and earlier ones grow: a queued message goes to the end when it starts, after replies that came
+  // in while it waited, and a streaming reply can grow after a later notice.
+  const readTexts = async () => JSON.parse((await call(orchestrator, "read_session", { sessionId: worker })).text)
+    .messages.map(({ text }: { text: string }) => text);
+  const queued = { id: "u2", role: "user", text: "Also check v2", state: "queued", createdAt: Date.now() };
+  workerSession.agent.messages.push(queued);
+  assert.deepEqual(await readTexts(), ["Also check v2"]);
+  const answer = { id: "r2", role: "agent", text: "v1 is", state: "streaming", createdAt: Date.now() };
+  workerSession.agent.messages.push(answer, { id: "n1", role: "system", kind: "notice", text: "Committed abc123", createdAt: Date.now() });
+  workerSession.agent.messages.splice(workerSession.agent.messages.indexOf(queued), 1);
+  delete (queued as { state?: string }).state;
+  workerSession.agent.messages.push(queued);
+  assert.deepEqual(await readTexts(), ["v1 is", "Committed abc123"], "replies before a moved message are still new");
+  answer.text = "v1 is fine.";
+  delete (answer as { state?: string }).state;
+  assert.deepEqual(await readTexts(), ["v1 is fine."], "an earlier reply that grew is read again");
   assert.equal((await call(orchestrator, "read_session", { sessionId: orchestratorId })).success, false, "it cannot read itself as a session");
 
   // The worker is busy, so the message waits in its queue, and the pending question stays the user's.
@@ -184,6 +221,21 @@ test("the orchestrator lists, reads, starts and messages other sessions, and nev
   assert.equal(created.agent.messages.find(({ role }: { role: string }) => role === "user").text, "From the orchestrator: Update the README.");
   assert.equal(requests.findLast(({ method }) => method === "turn/start").params.threadId, created.threadId, "the new session starts working");
 
+  complete(orchestrator);
+
+  // Editing an earlier orchestrator message drops the turns that held its reads, so it reads the latest messages again.
+  const first = orchestrator.agent.messages.find(({ role }: { role: string }) => role === "user");
+  await runtime.command({ type: "editMessage", agentId: orchestratorId, messageId: first.id, text: "What is going on now?" });
+  const reread = JSON.parse((await call(orchestrator, "read_session", { sessionId: worker, messages: 2 })).text);
+  assert.equal(reread.messages.length, 2);
+  assert.equal(reread.note, undefined);
+
+  // Deleting a session forgets what was read from it.
+  await call(orchestrator, "read_session", { sessionId: started.sessionId });
+  assert.equal(internal.orchestratorReads.get(orchestratorId).has(started.sessionId), true);
+  complete(created);
+  await runtime.command({ type: "delete", agentId: started.sessionId });
+  assert.equal(internal.orchestratorReads.get(orchestratorId).has(started.sessionId), false);
   complete(orchestrator);
 });
 
