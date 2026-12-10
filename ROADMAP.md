@@ -5,9 +5,10 @@
 - Direct Codex and Claude sessions that read the whole workspace and native child transcripts.
 - One `orchestra codex|claude` launcher with sign-in checks and automatic ports.
 - Workspace folders that hold one repository, a monorepo, or several repositories; a task asks once on its first write to each repository, then has an agent-run worktree workflow and commit and push notes in the chat.
-- Multi-repository workspaces in a three-panel workspace: an orchestrator chat, a session list (with a cards view), and the selected conversation; status filters and a needs-attention list linked to task conversations.
+- Multi-repository workspaces in a three-panel workspace: an orchestrator chat, a session list (with a cards view), and the selected conversation, with status filters that show which tasks need attention.
 - Persistent product questions, restart recovery, queueing, and observable token usage.
 - A desktop app with a tray icon, attention badge and notifications, packaged for Linux.
+- Strict type checking, unit and integration tests, and CI on Node 22 and 24.
 
 See [WORKSPACE.md](WORKSPACE.md) for launch and recovery details.
 
