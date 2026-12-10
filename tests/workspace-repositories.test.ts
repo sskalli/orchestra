@@ -8,6 +8,7 @@ import { resolveProjects } from "../src/workspace-projects.ts";
 import { commandFolders, commandPaths, discoverRepositories, instructionContext, instructionFiles, repositoryContaining } from "../src/workspace-repositories.ts";
 import { homedir } from "node:os";
 import { WorkspaceRuntime } from "../src/workspace-runtime.ts";
+import { workspaceStore } from "../src/workspace-store.ts";
 
 function git(cwd: string, ...args: string[]) {
   return execFileSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", ...args],
@@ -48,6 +49,66 @@ test("repositories are found inside plain folders and named after the folder", a
   assert.equal(repositoryContaining(found, join(dev, "notes.txt")), undefined);
   // A folder that is itself a checkout is one repository with the folder's ID.
   assert.deepEqual((await discoverRepositories([{ id: "app", path: checkouts.app }])).map(({ id }) => id), ["app"]);
+});
+
+test("invalid Git markers do not hide the repositories inside a workspace folder", async (t) => {
+  const { dev, checkouts } = folderOfCheckouts(t);
+  mkdirSync(join(dev, ".git"));
+  writeFileSync(join(dev, "group", ".git"), "gitdir: /missing/orchestra-git-directory\n");
+  const found = await discoverRepositories([{ id: "dev", path: dev }]);
+  assert.deepEqual(found.map(({ id }) => id), ["dev/app", "dev/group/lib"]);
+  assert.deepEqual(found.map(({ path }) => path), [checkouts.app, checkouts.lib]);
+  assert.ok(found.every(({ gitDirectory }) => gitDirectory));
+});
+
+test("restart clears legacy empty-path repository grants and reconnects saved tasks", async (t) => {
+  const { root, dev } = folderOfCheckouts(t);
+  mkdirSync(join(dev, ".git"));
+  const store = workspaceStore(dev, join(root, "state"));
+  const seed = new WorkspaceRuntime({ cwd: dev, projects: [{ id: "dev", path: dev }] });
+  t.after(() => seed.close());
+  const agent = structuredClone((seed as any).createAgent("saved-task", "Saved task", "worker").agent);
+  agent.directTask = { projectIds: ["dev/", "dev/app"], folder: root };
+  agent.projectId = "dev/";
+  agent.status = "working";
+  agent.messages = [{ id: "submitted", role: "user", text: "Continue the work", state: "streaming" }];
+  store.save([{ agent, threadId: "saved-thread", run: { messageId: "submitted", turnId: "saved-turn" } }]);
+  const requests: string[] = [];
+  const server = {
+    call: async (method: string): Promise<any> => {
+      requests.push(method);
+      if (method === "initialize") return {};
+      if (method === "account/read") return { account: { type: "chatgpt" } };
+      if (method === "thread/resume") return { modelProvider: "openai", thread: {
+        id: "saved-thread", status: { type: "idle" }, turns: [{ id: "saved-turn", status: "interrupted" }],
+      } };
+      if (method === "model/list") return { data: [] };
+      if (method === "skills/list") return { data: [] };
+      throw new Error(`Unexpected fixture RPC ${method}`);
+    },
+    notify: () => {}, reply: () => {}, reject: () => {}, close: async () => {},
+  };
+  const runtime = new WorkspaceRuntime({ cwd: dev, projects: [{ id: "dev", path: dev }], store, createServer: () => server });
+  t.after(() => runtime.close());
+  await runtime.start();
+  assert.equal(runtime.snapshot().provider.state, "ready", runtime.snapshot().provider.message);
+  assert.ok(requests.includes("thread/resume"));
+  const restored = runtime.snapshot().agents.find(({ id }) => id === agent.id)!;
+  assert.deepEqual(restored.directTask?.projectIds, ["dev/app"]);
+  assert.equal(restored.directTask?.folder, root);
+  assert.equal(restored.projectId, undefined);
+  assert.equal(restored.unavailableReason, undefined);
+  assert.equal(restored.messages[0].text, "Continue the work");
+  assert.ok(restored.messages.some(({ text }) => /cleared an invalid write permission/.test(text)));
+  await runtime.close();
+  const saved = store.load()![0];
+  assert.equal(saved.threadId, "saved-thread");
+  assert.deepEqual(saved.agent.directTask?.projectIds, ["dev/app"]);
+  const notices = saved.agent.messages.filter(({ text }) => /cleared an invalid write permission/.test(text)).length;
+  const reopened = new WorkspaceRuntime({ cwd: dev, projects: [{ id: "dev", path: dev }] });
+  t.after(() => reopened.close());
+  (reopened as any).restore([saved]);
+  assert.equal(reopened.snapshot().agents.find(({ id }) => id === agent.id)!.messages.filter(({ text }) => /cleared an invalid write permission/.test(text)).length, notices);
 });
 
 test("the topbar lists every repository found in a plain folder", async (t) => {

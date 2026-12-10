@@ -876,6 +876,12 @@ export class WorkspaceRuntime {
     for (const { agent } of saved) {
       upgradeSavedTask(agent);
       if (agent.directTask) {
+        const invalidRootIds = agent.directTask.projectIds.filter((id) => this.projects.some((project) => id === `${project.id}/`));
+        if (invalidRootIds.length) {
+          agent.directTask.projectIds = agent.directTask.projectIds.filter((id) => !invalidRootIds.includes(id));
+          if (agent.projectId && invalidRootIds.includes(agent.projectId)) delete agent.projectId;
+          agent.messages.push(message("system", "Orchestra cleared an invalid write permission for the workspace folder. Your conversation is kept; writing to a repository will ask for permission again.", "notice"));
+        }
         // A single-repository workspace keeps its tasks when only the repository's ID changes.
         const [only] = agent.directTask.projectIds;
         if (this.projects.length === 1 && agent.directTask.projectIds.length === 1 && !configuredIds.has(only) && !only.includes("/")) {

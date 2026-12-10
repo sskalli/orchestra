@@ -30,7 +30,7 @@ export function realLocation(path: string): string {
   }
 }
 
-function findCheckouts(folder: string, depth: number, found: string[]) {
+async function findCheckouts(folder: string, depth: number, found: { path: string; gitDirectory: string }[]) {
   let entries;
   try {
     entries = readdirSync(folder, { withFileTypes: true });
@@ -38,13 +38,16 @@ function findCheckouts(folder: string, depth: number, found: string[]) {
     return;
   }
   if (entries.some((entry) => entry.name === ".git")) {
-    found.push(folder);
-    return;
+    const gitDirectory = await gitCommonDirectory(folder);
+    if (gitDirectory && existsSync(gitDirectory)) {
+      found.push({ path: folder, gitDirectory });
+      return;
+    }
   }
   if (depth >= searchDepth) return;
   for (const entry of entries) {
     if (entry.isDirectory() && !entry.name.startsWith(".") && !skippedFolders.has(entry.name)) {
-      findCheckouts(join(folder, entry.name), depth + 1, found);
+      await findCheckouts(join(folder, entry.name), depth + 1, found);
     }
   }
 }
@@ -58,11 +61,12 @@ export async function discoverRepositories(projects: readonly WorkspaceProject[]
       repositories.push({ id: project.id, path: project.path, projectId: project.id, gitDirectory });
       continue;
     }
-    const checkouts: string[] = [];
-    findCheckouts(project.path, 0, checkouts);
-    for (const path of checkouts) {
-      const id = `${project.id}/${relative(project.path, path).split(sep).join("/")}`;
-      repositories.push({ id, path, projectId: project.id, gitDirectory: await gitCommonDirectory(path) });
+    const checkouts: { path: string; gitDirectory: string }[] = [];
+    await findCheckouts(project.path, 0, checkouts);
+    for (const { path, gitDirectory } of checkouts) {
+      const offset = relative(project.path, path).split(sep).join("/");
+      const id = offset ? `${project.id}/${offset}` : project.id;
+      repositories.push({ id, path, projectId: project.id, gitDirectory });
     }
   }
   return repositories;
