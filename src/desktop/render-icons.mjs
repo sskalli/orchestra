@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
-const svg = (name) => `data:image/svg+xml;base64,${readFileSync(join(root, "src", name)).toString("base64")}`;
+const svg = (name) => `data:image/svg+xml;base64,${readFileSync(join(root, "assets/icons", name)).toString("base64")}`;
 const icons = [
   // The app icon sits on the workspace's dark background so it reads on light and dark launchers.
   { file: "orchestra.png", source: svg("orchestra-icon.svg"), size: 512, background: "#101112" },
@@ -43,8 +43,8 @@ void app.whenReady().then(async () => {
   await window.loadURL("about:blank");
   for (const icon of icons) {
     const png = await window.webContents.executeJavaScript(render(icon));
-    writeFileSync(join(root, "src/desktop/icons", icon.file), Buffer.from(png.split(",")[1], "base64"));
-    console.log(`src/desktop/icons/${icon.file}`);
+    writeFileSync(join(root, "assets/icons/desktop", icon.file), Buffer.from(png.split(",")[1], "base64"));
+    console.log(`assets/icons/desktop/${icon.file}`);
   }
   app.quit();
 });

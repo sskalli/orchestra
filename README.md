@@ -4,7 +4,7 @@
 
 Orchestra is a local workspace for running several Codex or Claude Code sessions at once across one or more Git repositories. Each session is a chat with a coding agent: you plan with it, answer its questions, approve the access it asks for, and review the changes it makes. An orchestrator chat keeps track of the other sessions and tells you which ones are waiting for you.
 
-![The Orchestra workspace: the orchestrator chat, the session list, and a session waiting for an answer](docs/workspace.png)
+![The Orchestra workspace: the orchestrator chat, the session list, and a session waiting for an answer](docs/images/workspace.png)
 
 ## What it does
 
