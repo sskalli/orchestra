@@ -8,7 +8,7 @@ import { ClaudeAppServer } from "../src/claude-app-server.ts";
 import { WorkspaceRuntime } from "../src/workspace-runtime.ts";
 import { workspaceStore } from "../src/workspace-store.ts";
 
-type Io = { options: any; nextUser: () => Promise<any>; interrupted: () => boolean };
+type Io = { options: any; nextUser: () => Promise<any>; interrupted: () => boolean; flagSettings: any[] };
 type Script = (io: Io) => AsyncGenerator<any>;
 
 /** Stands in for the Agent SDK query(): each turn runs the next script against the streamed prompt. */
@@ -17,11 +17,12 @@ function fakeClaude(scripts: Script[]) {
   const query = ({ prompt, options }: { prompt: AsyncIterable<any>; options?: any }) => {
     const iterator = prompt[Symbol.asyncIterator]();
     let interrupted = false;
-    const io: Io = { options, nextUser: async () => (await iterator.next()).value, interrupted: () => interrupted };
+    const io: Io = { options, nextUser: async () => (await iterator.next()).value, interrupted: () => interrupted, flagSettings: [] };
     turns.push(io);
     const script = scripts.shift();
     if (!script) throw new Error("No scripted Claude turn left.");
-    return Object.assign(script(io), { interrupt: async () => { interrupted = true; } }) as any;
+    return Object.assign(script(io), { interrupt: async () => { interrupted = true; },
+      applyFlagSettings: async (settings: any) => { io.flagSettings.push(settings); } }) as any;
   };
   return { query, turns };
 }
@@ -263,10 +264,12 @@ test("the first write to a Claude task's repository asks once, then the task wri
   const decisions: any[] = [];
   const turns: any[] = [];
   let root = "";
+  let flagSettings: any[] = [];
   const { runtime, agent, root: workspace } = await claudeWorkspace(t, [
     async function* (io) {
       const first = await io.nextUser();
       turns.push(io.options);
+      flagSettings = io.flagSettings;
       const signal = new AbortController().signal;
       assert.ok(!io.options.additionalDirectories.includes(root),
         "workspace folders are not working directories, where Claude Code would accept edits and sandboxed writes");
@@ -300,7 +303,12 @@ test("the first write to a Claude task's repository asks once, then the task wri
   assert.deepEqual(decisions[0].updatedPermissions, [
     { type: "addRules", rules: [{ toolName: "Edit", ruleContent: `/${root}/**` }], behavior: "allow", destination: "session" },
     { type: "addDirectories", directories: [root], destination: "session" },
-  ], "Claude Code lets its file tools and sandboxed commands write the repository for the rest of the session");
+  ], "Claude Code lets its file tools write the repository for the rest of the session");
+  assert.equal(flagSettings.length, 1, "the grant widens the running sandbox once");
+  assert.deepEqual(flagSettings[0].sandbox.filesystem.allowWrite, [...turns[0].sandbox.filesystem.allowWrite, root],
+    "sandboxed commands in the same turn can write the repository, next to the tool caches");
+  assert.equal(flagSettings[0].sandbox.enabled, true, "the rest of the sandbox stays as the turn started");
+  assert.deepEqual(flagSettings[0].sandbox.network, turns[0].sandbox.network, "the grant does not open the network");
   assert.equal(agent(agentId).messages.filter(({ commandApproval }) => commandApproval).length, 1, "only the first write asked");
   assert.deepEqual(agent(agentId).directTask?.projectIds, ["app"]);
   assert.equal(agent(agentId).checkoutBases?.length, 1, "the repository was snapshotted before its first write");
