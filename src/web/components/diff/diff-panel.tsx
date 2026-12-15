@@ -1,7 +1,7 @@
 import { LuChevronDown, LuChevronRight, LuFileDiff, LuX } from "react-icons/lu";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, KeyboardEvent, PointerEvent, ReactNode, RefObject } from "react";
-import type { DiffFile, DiffGroup, TaskDiff } from "../../../server/git/diff.ts";
+import type { DiffFile, DiffGroup, TaskDiff } from "../../../shared/diff.ts";
 import { buildFileTree, treeFiles, type FileTreeNode } from "./diff-tree.ts";
 import type { WorkspaceAgent } from "../../../shared/types.ts";
 import "./diff-panel.css";

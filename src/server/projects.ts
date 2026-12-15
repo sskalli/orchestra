@@ -1,8 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { realpathSync, statSync } from "node:fs";
 import { basename, isAbsolute, relative, resolve, sep } from "node:path";
-
-export type WorkspaceProject = { id: string; path: string };
+import type { WorkspaceProject } from "../shared/types.ts";
 
 export function resolveProjects(projects: WorkspaceProject[]): WorkspaceProject[] {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));

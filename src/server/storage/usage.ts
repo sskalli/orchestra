@@ -1,11 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { tokenFields, type UsageAttribution, type UsageSnapshot, type UsageSummary, type UsageTokens, type UsageTotals, type UsageTurn } from "../../shared/usage.ts";
 
-const tokenFields = ["totalTokens", "inputTokens", "cachedInputTokens", "outputTokens", "reasoningOutputTokens"] as const;
-type TokenField = typeof tokenFields[number];
-export type UsageTokens = Record<TokenField, number> & { cacheWriteInputTokens?: number };
-export type UsageAttribution = { agentId: string; runId?: string; model?: string };
 type UsageThread = {
   id: string;
   agentId?: string;
@@ -14,26 +11,6 @@ type UsageThread = {
   checkpointTurnId?: string;
   unattributedTokens?: UsageTokens;
 };
-export type UsageTurn = {
-  threadId: string;
-  turnId: string;
-  attribution?: UsageAttribution;
-  tokens: UsageTokens | null;
-  partial: boolean;
-};
-export type UsageTotals = {
-  tokens: UsageTokens | null;
-  observedTurns: number;
-  partialTurns: number;
-  unknownTurns: number;
-};
-export type UsageSummary = {
-  total: UsageTotals;
-  byAgent: Record<string, UsageTotals>;
-  byRun: Record<string, UsageTotals>;
-  unattributedTokens: UsageTokens | null;
-};
-export type UsageSnapshot = UsageSummary & { turns: UsageTurn[] };
 
 const zero = (): UsageTokens => ({
   totalTokens: 0, inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0,

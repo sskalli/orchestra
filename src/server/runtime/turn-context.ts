@@ -7,7 +7,7 @@ import { fromOrchestrator, legacyQuestionResolutionPrefix, orchestratorInstructi
 import { toolCacheFolders } from "./permissions.ts";
 import { commandPaths, instructionContext, instructionFiles } from "../git/repositories.ts";
 import type { WorkspaceRepository } from "../git/repositories.ts";
-import type { WorkspaceProject } from "../projects.ts";
+import type { WorkspaceProject } from "../../shared/types.ts";
 import type { AgentSession } from "./session.ts";
 import type { WorkspaceMessage, WorkspaceProvider } from "../../shared/types.ts";
 

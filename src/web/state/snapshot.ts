@@ -1,5 +1,5 @@
 // The workspace snapshot as the browser receives it.
-import type { WorkspaceRuntime } from "../../server/runtime/runtime.ts";
+import type { WorkspaceSnapshot } from "../../shared/types.ts";
 
-export type Snapshot = ReturnType<WorkspaceRuntime["snapshot"]>;
+export type Snapshot = WorkspaceSnapshot;
 export type Agent = Snapshot["agents"][number];

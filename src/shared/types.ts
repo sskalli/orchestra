@@ -1,8 +1,10 @@
 // The workspace's shared data model: what the runtime publishes to the browser and the commands it accepts.
 // The browser imports only these types, never the runtime itself.
 import type { ModelSettings } from "./models.ts";
-import type { WorkspaceProject } from "../server/projects.ts";
-import type { WorkspaceUsage } from "../server/storage/usage.ts";
+import type { UsageSummary } from "./usage.ts";
+
+/** A workspace repository: its ID in the workspace and its folder. */
+export type WorkspaceProject = { id: string; path: string };
 
 export type Duty = "lead" | "coder" | "reviewer" | "tester" | "analyser" | "designer" | "pm";
 export type AgentStatus = "idle" | "working" | "attention" | "done" | "error" | "notice";
@@ -103,7 +105,7 @@ export type WorkspaceSnapshot = {
   workspaceKey: string;
   provider: { name: WorkspaceProvider; state: "demo" | "connecting" | "ready" | "signed-out" | "error" | "usage-limit"; message?: string };
   agents: WorkspaceAgent[];
-  usage?: Omit<ReturnType<WorkspaceUsage["summary"]>, "byRun"> & { issue?: string };
+  usage?: Omit<UsageSummary, "byRun"> & { issue?: string };
 };
 export type WorkspaceCommand =
   | { type: "createTask"; name: string; model?: string | null; effort?: string | null; orchestrator?: boolean }

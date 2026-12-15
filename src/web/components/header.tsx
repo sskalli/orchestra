@@ -2,7 +2,7 @@
 import { LuTriangleAlert } from "react-icons/lu";
 import { isProjectChecked, projectFilterLabel, toggleProject, workspaceFilter } from "../state/project-filter.ts";
 import type { ProjectFilter } from "../state/project-filter.ts";
-import type { WorkspaceProject } from "../../server/projects.ts";
+import type { WorkspaceProject } from "../../shared/types.ts";
 import type { Snapshot } from "../state/snapshot.ts";
 
 type UsageTotals = NonNullable<Snapshot["usage"]>["total"];

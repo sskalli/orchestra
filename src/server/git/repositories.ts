@@ -3,7 +3,7 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "n
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { gitCommonDirectory } from "./activity.ts";
-import type { WorkspaceProject } from "../projects.ts";
+import type { WorkspaceProject } from "../../shared/types.ts";
 
 /**
  * A repository a task can be allowed to write. A folder that is itself in a Git repository is one repository with
