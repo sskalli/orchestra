@@ -1,21 +1,38 @@
-# Technical design
+# Architecture
 
 Orchestra runs a local TypeScript server and a React browser UI. The server owns configured repositories, session identities, queues, each task's record of its worktrees and Git activity, and persistent task data. Codex App Server executes turns and owns its native child threads. A Claude engine presents Claude Agent SDK sessions through the same App Server protocol subset. A thread is one Claude Code session, and a turn is one query over streamed input that also carries steering messages. Orchestra's workspace tools are an in-process MCP server. Claude permission prompts become the same approval requests. Subagent tasks become native child threads. Background subagents and background commands, whether the parent or a subagent started them, keep the turn open, and a subagent stays working until its own background commands finish and Claude Code resumes it. A local journal records thread and turn outcomes for restart recovery.
 
-The desktop app is an Electron shell around the same server. Its main process starts `workspace-server.ts` as a child process with Electron's own Node runtime (`ELECTRON_RUN_AS_NODE`), reads the address the server prints, and loads it in a window. The server keeps its own process, signals and shutdown, and a packaged app needs no separate Node install. A preload script with context isolation exposes only `window.orchestraDesktop`: the page reports its unseen alert count and newest alert for the badge, tray icon and notifications, and receives the task to open when a notification is clicked. The browser build never sees it. Quit stops the server with SIGTERM before Electron exits.
+The desktop app is an Electron shell around the same server. Its main process starts `src/server/main.ts` as a child process with Electron's own Node runtime (`ELECTRON_RUN_AS_NODE`), reads the address the server prints, and loads it in a window. The server keeps its own process, signals and shutdown, and a packaged app needs no separate Node install. A preload script with context isolation exposes only `window.orchestraDesktop`: the page reports its unseen alert count and newest alert for the badge, tray icon and notifications, and receives the task to open when a notification is clicked. The browser build never sees it. Quit stops the server with SIGTERM before Electron exits.
 
 ## Code layout
 
-`src/workspace-runtime.ts` owns the workspace state and the provider connection: it runs turns, handles the engine's events and requests, and saves and publishes the result. Each separate concern it relies on has its own module:
+The source is grouped by where it runs. Browser and shared code never import Node built-ins or server modules; `npm run check:boundaries` enforces it.
 
-- `workspace-types.ts`: the data the browser receives and the commands it sends. The browser imports only these types.
-- `workspace-session.ts`: what the runtime keeps per task while it runs, and message helpers.
-- `workspace-turn-context.ts`: each turn's instructions, writable folders and attached context.
-- `workspace-approvals.ts`: permission request cards and what "Allow for this task" grants.
-- `workspace-git-tracker.ts`: worktrees, commits and pushes a task makes.
-- `workspace-orchestrator.ts`: the orchestrator chat's session tools.
-- `workspace-model-catalog.ts`: the provider's model list.
-- `workspace-agent-tools.ts`: the tool definitions given to agents.
+| Folder | Runs in | Contents |
+| --- | --- | --- |
+| `src/server/` | Node | The HTTP and server-sent events server (`main.ts`), launch options, workspace folders and repositories. |
+| `src/server/runtime/` | Node | The workspace runtime and the concerns it relies on. |
+| `src/server/engines/` | Node | The Codex App Server client and the Claude engine that presents Claude Agent SDK sessions through the same protocol. |
+| `src/server/git/` | Node | Repository discovery, Git activity tracking and the changes view's diffs. |
+| `src/server/storage/` | Node | Saved tasks, path reservations and token usage. |
+| `src/shared/` | Both | The data the browser receives and the commands it sends (`types.ts`), and pure helpers both sides use. |
+| `src/web/` | Browser | The React client: `main.tsx`, `components/` by feature, `hooks/`, `api/` for the server connection, and `state/` for layout, preferences and alerts. |
+| `src/cli/` | Node | The `orchestra` launcher and its sign-in checks. |
+| `src/desktop/` | Electron | The desktop shell, preload script and icon renderer. |
+| `scripts/` | Node | The web build and the import boundary check. |
+| `assets/icons/` | | The browser icons and the desktop PNG icons rendered from them. |
+| `tests/` | Node | Tests in the same `server/`, `shared/` and `web/` split. |
+
+`src/server/runtime/runtime.ts` owns the workspace state and the provider connection: it runs turns, handles the engine's events and requests, and saves and publishes the result. Each separate concern it relies on has its own module:
+
+- `shared/types.ts`: the data the browser receives and the commands it sends.
+- `runtime/session.ts`: what the runtime keeps per task while it runs, and message helpers.
+- `runtime/turn-context.ts`: each turn's instructions, writable folders and attached context.
+- `runtime/approvals.ts`: permission request cards and what "Allow for this task" grants.
+- `git/tracker.ts`: worktrees, commits and pushes a task makes.
+- `runtime/orchestrator-tools.ts`: the orchestrator chat's session tools.
+- `runtime/model-catalog.ts`: the provider's model list.
+- `runtime/agent-tools.ts`: the tool definitions given to agents.
 
 ## Sessions
 
@@ -41,4 +58,4 @@ Persist direct task history and enough queue and thread information to resume af
 
 ## Checks
 
-`npm run check` type-checks the whole project with `tsc` in strict mode (`npm run typecheck`), builds the workspace and runs the tests. Node runs the TypeScript files directly by stripping types, so only `tsc` catches type errors and names left pointing at deleted code. CI (`.github/workflows/ci.yml`) runs the same steps on Node 22 and 24 for every push to `main` and every pull request.
+`npm run check` type-checks the whole project with `tsc` in strict mode (`npm run typecheck`), checks the import boundaries (`npm run check:boundaries`), builds the workspace and runs the tests. Node runs the TypeScript files directly by stripping types, so only `tsc` catches type errors and names left pointing at deleted code. CI (`.github/workflows/ci.yml`) runs the same steps on Node 22 and 24 for every push to `main` and every pull request.

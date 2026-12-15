@@ -10,7 +10,7 @@
 - A desktop app with a tray icon, attention badge and notifications, packaged for Linux.
 - Strict type checking, unit and integration tests, and CI on Node 22 and 24.
 
-See [WORKSPACE.md](WORKSPACE.md) for launch and recovery details.
+See the [user guide](user-guide.md) for launch and recovery details.
 
 ## Next milestones
 

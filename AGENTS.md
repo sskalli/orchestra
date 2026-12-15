@@ -1,6 +1,6 @@
 # Working on Orchestra
 
-Read `PRODUCT.md`, `TECHNICAL.md`, and `ROADMAP.md` before implementing. Use them to understand the product intent, technical constraints, and current priorities.
+Read `docs/product.md`, `docs/architecture.md`, and `docs/roadmap.md` before implementing. Use them to understand the product intent, technical constraints, and current priorities.
 
 Verify provider behavior against the current direct-task workflow. When behavior is unclear, unsupported, or inconsistent with the expected result, surface it with concrete reproduction steps rather than guessing.
 
