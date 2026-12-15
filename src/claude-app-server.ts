@@ -83,6 +83,8 @@ type Run = {
   writeTurn: boolean;
   /** Folders the turn's file tools may write, including those the user allowed during the turn. */
   writable: string[];
+  /** The sandbox settings the query runs with, widened by folders the user allows during the turn. */
+  sandbox: NonNullable<Options["sandbox"]>;
   /** The folder each tool call runs in, by tool use ID, as Claude Code reports it to hooks. */
   toolFolders: Map<string, string>;
   /** Shell commands running now, by tool use ID; a network request names the command when only one runs. */
@@ -184,8 +186,8 @@ export function sessionGrants(suggestions: PermissionUpdate[] | undefined): Perm
 }
 
 /**
- * Lets the rest of the session write folders the user allowed during a turn: an Edit allow rule, which Claude Code also
- * adds to the folders sandboxed commands may write, and the folders as working directories for its file tools.
+ * Lets the rest of the session's file tools write folders the user allowed during a turn: an Edit allow rule and the
+ * folders as working directories. Sandboxed commands do not pick these up; `widenSandbox` gives them the folders.
  */
 export function folderGrants(roots: string[]): PermissionUpdate[] {
   if (!roots.length) return [];
@@ -604,6 +606,13 @@ export class ClaudeAppServer implements ProviderServer {
       }
       return { continue: true };
     };
+    // Sandboxed commands run without asking from the first turn: the sandbox keeps their writes to the task's own
+    // folder, the folders it may write and the tool caches (such as ~/.npm), and their network to the allowed hosts.
+    const sandbox: NonNullable<Options["sandbox"]> = {
+      enabled: true, failIfUnavailable: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: true,
+      network: { allowedDomains: hosts },
+      filesystem: { allowWrite: toolCacheFolders() },
+    };
     const options: Options = {
       cwd,
       // Only folders the task may write: Claude Code accepts edits in its working directories and lets sandboxed
@@ -628,13 +637,7 @@ export class ClaudeAppServer implements ProviderServer {
         PostToolUse: [{ matcher: "Bash", hooks: [commandFinished] }],
         PostToolUseFailure: [{ matcher: "Bash", hooks: [commandFinished] }],
       },
-      sandbox: {
-        // Sandboxed commands run without asking from the first turn: the sandbox keeps their writes to the task's own
-        // folder, the folders it may write and the tool caches (such as ~/.npm), and their network to the allowed hosts.
-        enabled: true, failIfUnavailable: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: true,
-        network: { allowedDomains: hosts },
-        filesystem: { allowWrite: toolCacheFolders() },
-      },
+      sandbox: { ...sandbox, filesystem: { ...sandbox.filesystem } },
       ...(process.env.CLAUDE_BIN ? { pathToClaudeCodeExecutable: process.env.CLAUDE_BIN } : {}),
       abortController: abort,
       env,
@@ -645,7 +648,7 @@ export class ClaudeAppServer implements ProviderServer {
       threadId: thread.id, turn, query: this.query({ prompt: input, options }), input, abort,
       unanswered: new Set([first.uuid!]), interrupted: false, streamItems: new Map(), blockItems: new Map(),
       children: new Map(), tasks: new Map(), taskNames: new Map(), requests: new Set(), finished: false, waiting: false,
-      writeTurn: implementation, writable: [...writable], toolFolders: new Map(), toolCommands: new Map(), agentNames: new Map(),
+      writeTurn: implementation, writable: [...writable], sandbox, toolFolders: new Map(), toolCommands: new Map(), agentNames: new Map(),
     };
     this.runs.set(thread.id, active);
     thread.turns = [...thread.turns.slice(-7), turn];
@@ -746,9 +749,25 @@ export class ClaudeAppServer implements ProviderServer {
       if (roots.length && !run.finished) {
         run.writable.push(...roots);
         run.writeTurn = true;
+        await this.widenSandbox(run, roots);
       }
       return this.permissionResult(response?.decision, input, [...grants, ...folderGrants(roots)]);
     };
+  }
+
+  /**
+   * Lets the running turn's sandboxed commands write folders the user allowed during it. Claude Code sets a session's
+   * sandbox when the query starts and does not widen it for permission updates, but it applies new flag settings live.
+   * Without this, every write in the granted folder would leave the sandbox and ask until the next turn.
+   */
+  private async widenSandbox(run: Run, roots: string[]) {
+    const allowWrite = [...new Set([...(run.sandbox.filesystem?.allowWrite ?? []), ...roots])];
+    run.sandbox = { ...run.sandbox, filesystem: { ...run.sandbox.filesystem, allowWrite } };
+    try {
+      await run.query.applyFlagSettings({ sandbox: run.sandbox });
+    } catch {
+      // The file tools can still write the folders, and the next turn's sandbox starts with them.
+    }
   }
 
   private permissionResult(decision: unknown, input: Record<string, unknown>, grants: PermissionUpdate[]): PermissionResult {
