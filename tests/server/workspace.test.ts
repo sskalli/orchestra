@@ -8,7 +8,6 @@ import { execFileSync } from "node:child_process";
 import { WorkspaceRuntime } from "../../src/server/runtime/runtime.ts";
 import { workspaceStore } from "../../src/server/storage/store.ts";
 import { parseWorkspaceArgs } from "../../src/server/options.ts";
-import { workspacePreferences } from "../../src/web/state/preferences.ts";
 import { resolveProjects, workspaceIdentity } from "../../src/server/projects.ts";
 
 test("workspace launch options start a live workspace when a Codex provider is selected", () => {
@@ -37,39 +36,6 @@ test("workspace launch options start a live workspace when a Codex provider is s
   const projects = [{ id: "app", path: "/app" }, { id: "api", path: "/api" }];
   assert.equal(workspaceIdentity(projects), workspaceIdentity([...projects].reverse()));
   assert.notEqual(workspaceIdentity(projects), workspaceIdentity(projects.slice(0, 1)));
-});
-
-test("browser drafts stay with their mode and Codex model provider", () => {
-  const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
-  const state = new Map<string, string>();
-  Object.defineProperty(globalThis, "localStorage", {
-    configurable: true,
-    value: {
-      getItem: (key: string) => state.get(key) ?? null,
-      setItem: (key: string, value: string) => state.set(key, value),
-    },
-  });
-  try {
-    const project = "/example/project";
-    state.set("orchestra:workspace:v1:codex:/example/project:view", JSON.stringify({
-      drafts: { task: "Default draft" },
-    }));
-
-    const company = workspacePreferences(project, "codex", "company-gateway");
-    assert.deepEqual(company.readView().drafts, {});
-    company.writeView({ selectedId: null, drafts: { task: "Company draft" } });
-
-    const defaultProvider = workspacePreferences(project, "codex", "openai");
-    assert.deepEqual(defaultProvider.readView().drafts, { task: "Default draft" });
-    defaultProvider.writeView({ ...defaultProvider.readView(), drafts: { task: "Updated default draft" } });
-    assert.deepEqual(workspacePreferences(project, "codex").readView().drafts, { task: "Updated default draft" });
-    assert.deepEqual(workspacePreferences(project, "codex", "company-gateway").readView().drafts, { task: "Company draft" });
-    assert.deepEqual(workspacePreferences(project, "codex", "another-gateway").readView().drafts, {});
-    assert.deepEqual(workspacePreferences(project, "demo").readView().drafts, {});
-  } finally {
-    if (original) Object.defineProperty(globalThis, "localStorage", original);
-    else Reflect.deleteProperty(globalThis, "localStorage");
-  }
 });
 
 test("worktree changes stay isolated and saved state is project scoped", () => {

@@ -10,15 +10,15 @@ The source is grouped by where it runs. Browser and shared code never import Nod
 
 | Folder | Runs in | Contents |
 | --- | --- | --- |
-| `src/server/` | Node | The HTTP and server-sent events server (`main.ts`), launch options, workspace folders and repositories. |
+| `src/server/` | Node | The HTTP and server-sent events server (`main.ts`), launch options, workspace folders, file attachments, local images in chats, and the demo workspace. |
 | `src/server/runtime/` | Node | The workspace runtime and the concerns it relies on. |
 | `src/server/engines/` | Node | The Codex App Server client and the Claude engine that presents Claude Agent SDK sessions through the same protocol. |
 | `src/server/git/` | Node | Repository discovery, Git activity tracking and the changes view's diffs. |
 | `src/server/storage/` | Node | Saved tasks, path reservations and token usage. |
 | `src/shared/` | Both | The data the browser receives and the commands it sends (`types.ts`), and pure helpers both sides use. |
-| `src/web/` | Browser | The React client: `main.tsx`, `components/` by feature, `hooks/`, `api/` for the server connection, and `state/` for layout, preferences and alerts. |
+| `src/web/` | Browser | The React client: `main.tsx`, `components/` by feature, `hooks/`, `api/` for the server connection, and `state/` for the panel layout, preferences, project filter and activity log. |
 | `src/cli/` | Node | The `orchestra` launcher and its sign-in checks. |
-| `src/desktop/` | Electron | The desktop shell, preload script and icon renderer. |
+| `src/desktop/` | Electron | The desktop shell, its preload script, the icon renderer and the Electron install check the launcher uses. |
 | `scripts/` | Node | The web build and the import boundary check. |
 | `assets/icons/` | | The browser icons and the desktop PNG icons rendered from them. |
 | `tests/` | Node | Tests in the same `server/`, `shared/` and `web/` split. |
