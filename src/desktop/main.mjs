@@ -4,10 +4,10 @@ import { spawn, spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { isMode, serverArguments, signInStatus } from "../orchestra-launch.mjs";
+import { isMode, serverArguments, signInStatus } from "../cli/launch.mjs";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
-const icons = join(root, "src/desktop/icons");
+const icons = join(root, "assets/icons/desktop");
 const appIcon = nativeImage.createFromPath(join(icons, "orchestra.png"));
 const trayIcon = nativeImage.createFromPath(join(icons, "tray.png"));
 const trayAlertIcon = nativeImage.createFromPath(join(icons, "tray-alert.png"));
@@ -119,7 +119,7 @@ async function checkSignIn(engine, provider) {
 function startServer(serverArgs, cwd) {
   return new Promise((resolveAddress, reject) => {
     const output = [];
-    server = spawn(process.execPath, [join(root, "src/workspace-server.ts"), ...serverArgs], {
+    server = spawn(process.execPath, [join(root, "src/server/main.ts"), ...serverArgs], {
       cwd,
       env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
       stdio: ["ignore", "pipe", "pipe"],
